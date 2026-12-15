@@ -67,6 +67,7 @@ class StyleScore:
     punct_gap: float = 0.0
     ttr_gap: float = 0.0
     sent_sd_gap: float = 0.0
+    sent_len_gap: float = 0.0  # |median sentence length - person's median| / person's median
     caricature: float = 0.0
     copy_span: int = 0
     details: dict = field(default_factory=dict)
@@ -74,7 +75,7 @@ class StyleScore:
     def as_dict(self) -> dict:
         d = {k: getattr(self, k) for k in (
             "style_cos", "fw_jsd", "posnoise_jsd", "ngram_coverage", "punct_gap",
-            "ttr_gap", "sent_sd_gap", "caricature", "copy_span")}
+            "ttr_gap", "sent_sd_gap", "sent_len_gap", "caricature", "copy_span")}
         return {k: round(float(v), 4) for k, v in d.items()}
 
 
@@ -103,6 +104,9 @@ class StyleScorer:
             s.punct_gap, s.details["punct"] = self._punct_gap(st)
             s.ttr_gap = abs(mattr(st.words, 50) - self.p.ttr_by_window.get(50, 0.0))
             s.sent_sd_gap = self._sd_gap(st)
+            target = self.p.sentence_len.q50
+            if st.sent_lens and target:
+                s.sent_len_gap = abs(float(np.median(st.sent_lens)) - target) / target
             s.caricature, s.details["overused"] = self._caricature(text, st)
             s.copy_span = self.copy.longest_copied_span(text)
             out.append(s)

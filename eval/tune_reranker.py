@@ -26,7 +26,8 @@ import numpy as np
 from eval.datasets import load_wang, split_dev_test
 
 RESULTS = Path(__file__).parent / "results"
-TERMS = ["style_cos", "ngram_coverage", "posnoise_jsd", "punct_gap", "fw_jsd", "ttr_gap", "sent_sd_gap"]
+TERMS = ["style_cos", "ngram_coverage", "posnoise_jsd", "punct_gap", "fw_jsd", "ttr_gap", "sent_sd_gap",
+         "sent_len_gap"]
 
 
 def _z(x: np.ndarray) -> np.ndarray:
@@ -97,6 +98,28 @@ def main():
         u["luar"] = (Q[k : k + n] @ r).tolist()
         k += n
 
+    # Rescore candidates with the current scorer, so new terms can be evaluated on saved candidates.
+    import os
+
+    from eval.run import PERSONS
+
+    os.environ["VOICE_HOME"] = str(PERSONS)
+    from voice.config import get_settings
+
+    get_settings.cache_clear()
+    from voice.generate.compose import _style_emb_long
+    from voice.retrieve.index import style_centroid
+    from voice.score.style import StyleScorer
+    from voice.store import PersonStore
+
+    scorers: dict = {}
+    for u in units:
+        person = f"{args.dataset}_{u['author']}"
+        if person not in scorers:
+            st = PersonStore(person)
+            scorers[person] = StyleScorer(st.load_profile(), st.load_chunks(), style_centroid(st))
+        sc = scorers[person].score(u["candidates"], _style_emb_long(u["candidates"]))
+        u["style"] = [x.as_dict() for x in sc]
     X_list = [_z(np.array([[s[t] for t in TERMS] for s in u["style"]], dtype=float)) for u in units]
     y_list = [np.array(u["luar"]) for u in units]
     ok_list = [np.array([not m for m in u["meaning"]]) for u in units]

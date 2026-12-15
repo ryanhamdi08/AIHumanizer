@@ -93,7 +93,8 @@ class LLM:
     def text(self, system, user: str, step: str = "generate", variant: int = 0) -> str:
         raise NotImplementedError
 
-    def structured(self, system, user: str, schema: type[T], step: str = "check") -> T:
+    def structured(self, system, user: str, schema: type[T], step: str = "check", variant: int = 0) -> T:
+        """`variant` varies sampling across candidates where the provider allows it."""
         raise NotImplementedError
 
 
@@ -198,15 +199,18 @@ class DeepSeekLLM(LLM):
         messages = [{"role": "system", "content": flatten_system(system)}, {"role": "user", "content": user}]
         return self._call(step, messages, max_tokens=8000, **kw)
 
-    def structured(self, system, user: str, schema: type[T], step: str = "check") -> T:
+    def structured(self, system, user: str, schema: type[T], step: str = "check", variant: int = 0) -> T:
         messages = [
             {"role": "system", "content": flatten_system(system) + _json_instructions(schema)},
             {"role": "user", "content": user},
         ]
+        kw = self._thinking(step)
+        if step == "generate" and "reasoning_effort" not in kw:
+            kw["temperature"] = (0.6, 0.75, 0.9)[variant % 3]
         last = ""
         for _attempt in range(3):
             raw = self._call(step, messages, response_format={"type": "json_object"},
-                             max_tokens=16000, **self._thinking(step))
+                             max_tokens=16000, **kw)
             last = raw
             if raw.strip():
                 try:
@@ -275,7 +279,7 @@ class AnthropicLLM(LLM):
         resp = self._call(step, system, [{"role": "user", "content": user}])
         return "".join(b.text for b in resp.content if b.type == "text").strip()
 
-    def structured(self, system, user: str, schema: type[T], step: str = "check") -> T:
+    def structured(self, system, user: str, schema: type[T], step: str = "check", variant: int = 0) -> T:
         resp = self._call(step, system, [{"role": "user", "content": user}], output_format=schema)
         if resp.parsed_output is None:
             raise LLMError("Structured output could not be parsed.")

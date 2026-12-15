@@ -32,7 +32,7 @@ class FakeLLM:
         self.usage = Usage()
         self.calls = []
 
-    def structured(self, system, user, schema, step="check"):
+    def structured(self, system, user, schema, step="check", variant=0):
         self.calls.append(("structured", schema.__name__))
         if schema is DocumentPlan:
             paras = re.findall(r"\[(\d+)\] (.+)", user)
@@ -41,6 +41,16 @@ class FakeLLM:
                               neutral_text=t, must_keep=[])
                 for i, t in paras
             ])
+        if schema.__name__ == "CollageOut":  # collage: one sentence per point, citing its first option
+            from voice.collage.compose import CollageOut, Piece
+
+            pieces = []
+            for line in user.splitlines():
+                if m := re.match(r"\s+Point (\d+): (.+)", line):
+                    pieces.append(Piece(point=int(m.group(1)), sentence=m.group(2)))
+                elif (m := re.match(r"\s+\[(S\d+)\]", line)) and pieces and pieces[-1].source is None:
+                    pieces[-1].source = m.group(1)
+            return CollageOut(sentences=pieces)
         if schema is ClaimCheck:
             n = user.count("<candidate ")
             return ClaimCheck(verdicts=[ClaimVerdict(candidate=i, missing_claim_ids=[], added_content=[])
@@ -91,6 +101,9 @@ def person(tmp_path, monkeypatch):
     store.save_profile(build_profile("tester", docs))
     store.save_chunks([c for d in docs for c in chunk_document(d, min_words=10)])
     build_index("tester")
+    from voice.collage.bank import build_bank
+
+    build_bank("tester", docs)
     yield "tester"
     get_settings.cache_clear()
 
@@ -133,4 +146,23 @@ def test_rewrite_section_modes(person, mode):
     assert len(res.paragraphs[0].candidates) == (4 if mode == "both" else 3)
     for p in res.paragraphs:
         assert "Moreover" not in p.chosen
+    print(res.report())
+
+
+def test_rewrite_collage(person):
+    from voice.generate.compose import rewrite_document
+    from voice.ingest.loaders import load_text
+
+    doc = load_text(
+        "# A Note\n\nRemote work has changed offices, and many teams now meet less often.\n\n"
+        "This shift has benefits, and it has costs that are easy to miss.",
+        doc_id="in",
+    )
+    res = rewrite_document(person, doc, n_candidates=2, llm=FakeLLM(), mode="collage")
+    assert res.text.startswith("# A Note")
+    assert len(res.paragraphs) == 1  # one section
+    p = res.paragraphs[0]
+    assert p.unit == "section (collage)" and p.reuse is not None
+    assert len(p.candidates) == 2 and p.provenance
+    assert "Sources" in res.sources_markdown()
     print(res.report())

@@ -56,7 +56,9 @@ def rebuild(person: str, holdout: bool | None = None, index: bool = False) -> Re
     chunks = [c for d in prof_docs for c in chunk_document(d) if d.source == "imported" or c.n_words >= 40]
     store.save_chunks(chunks)
     if index:
+        from voice.collage.bank import build_bank
         from voice.retrieve.index import build_index
 
         build_index(person)
+        build_bank(person, prof_docs)
     return RebuildResult(prof, len(prof_docs), len(hold), len(chunks))

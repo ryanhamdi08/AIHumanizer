@@ -70,11 +70,16 @@ def profile(
 
 @app.command()
 def index(person: str):
-    """Embed retrieval chunks (style + semantic embeddings). Downloads models on first run."""
+    """Embed retrieval chunks and build the sentence bank for collage mode. Downloads models on first run."""
+    from voice.collage.bank import build_bank
     from voice.retrieve.index import build_index
+    from voice.store import PersonStore
 
     n = build_index(person)
-    typer.echo(f"Indexed {n} chunks for '{person}'.")
+    store = PersonStore(person)
+    hold = store.holdout_ids()
+    nb = build_bank(person, [d for d in store.load_documents() if d.id not in hold])
+    typer.echo(f"Indexed {n} chunks and {nb} sentences for '{person}'.")
 
 
 @app.command()
@@ -96,8 +101,10 @@ def rewrite(
     input_path: Path = typer.Argument(..., help="Text to rewrite (.md, .txt, .docx, .pdf)."),
     out: Path = typer.Option(None, "--out", "-o", help="Write the result here (default: print)."),
     n: int = typer.Option(None, help="Candidates per paragraph or section (default from settings)."),
-    mode: str = typer.Option(None, help="para | doc | both (default from settings, VOICE_MODE)."),
+    mode: str = typer.Option(None, help="para | doc | both | collage (default from settings, VOICE_MODE)."),
     diagnostics: bool = typer.Option(True, help="Print per-paragraph scores and gaps."),
+    sources: bool = typer.Option(False, "--sources", help="Collage mode: also write <out>.sources.md showing "
+                                 "which of your sentences each output sentence came from."),
 ):
     """Rewrite a document in the person's voice."""
     from voice.generate.compose import rewrite_document
@@ -110,6 +117,10 @@ def rewrite(
         typer.echo(f"Wrote {out}")
     else:
         typer.echo(result.text)
+    if sources:
+        src = (out or input_path).with_suffix(".sources.md")
+        src.write_text(result.sources_markdown())
+        typer.echo(f"Wrote {src}")
     if diagnostics:
         typer.echo("\n--- diagnostics ---\n" + result.report())
 

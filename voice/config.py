@@ -34,7 +34,8 @@ class Settings(BaseSettings):
     n_candidates: int = 3  # prompt variants per paragraph
     n_exemplars: int = 5  # exemplar paragraphs per prompt (para mode)
     n_exemplar_docs: int = 4  # sample documents per prompt (doc mode)
-    mode: str = "para"  # para | doc | both (see voice/generate/compose.py)
+    mode: str = "para"  # para | doc | both | collage (see voice/generate/compose.py, voice/collage/)
+    collage_options_per_claim: int = 8  # collage mode: own sentences offered per content point
     # Section prompt in doc mode: full (profile sheet + rules + claim list) or lite (writing samples
     # + the draft text itself, as in the few-shot baseline; meaning is still gated afterwards)
     prompt: str = "full"

@@ -53,6 +53,8 @@ class ParagraphResult:
     passed: bool
     repaired: bool = False
     unit: str = "paragraph"
+    reuse: float | None = None  # collage mode: share of the text that is the person's own words
+    provenance: list[dict] = field(default_factory=list)  # collage mode: source of each sentence
 
 
 @dataclass
@@ -63,6 +65,27 @@ class RewriteResult:
     usage: dict = field(default_factory=dict)
     mode: str = "para"
 
+    def sources_markdown(self) -> str:
+        """Collage mode: every sentence with where it came from."""
+        rows = [r for p in self.paragraphs for r in p.provenance]
+        if not rows:
+            return "No sentence sources (sources are recorded in collage mode only).\n"
+        own = sum(r["kind"] != "new" for r in rows)
+        lines = [f"# Sources\n\n{own}/{len(rows)} sentences built from your own writing.\n"]
+        for p in self.paragraphs:
+            last = None
+            for r in p.provenance:
+                if last is not None and r["para"] != last:
+                    lines.append("")
+                last = r["para"]
+                if r["kind"] == "new":
+                    lines.append(f"- {r['text']}  \n  *[new]*")
+                else:
+                    lines.append(f"- {r['text']}  \n  *[{r['kind']}, {r['overlap']:.0%} same words; from "
+                                 f"\"{r['doc_title']}\", paragraph {r['doc_para']}: \"{r['source_text']}\"]*")
+            lines.append("")
+        return "\n".join(lines)
+
     def report(self) -> str:
         lines = []
         for p in self.paragraphs:
@@ -72,6 +95,10 @@ class RewriteResult:
             s = p.style[p.chosen_idx]
             lines.append(f"     style cos {s['style_cos']:.3f} | fw JSD {s['fw_jsd']:.3f} | "
                          f"punct gap {s['punct_gap']:.2f} | copy span {s['copy_span']}")
+            if p.reuse is not None:
+                n_src = {k: sum(r["kind"] == k for r in p.provenance) for k in ("verbatim", "adapted", "new")}
+                lines.append(f"     own words {p.reuse:.0%} | sentences: {n_src['verbatim']} verbatim, "
+                             f"{n_src['adapted']} adapted, {n_src['new']} new")
             for reason in p.meaning[p.chosen_idx]:
                 lines.append(f"     ! {reason}")
         u = self.usage
@@ -158,8 +185,8 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
     s = get_settings()
     n = n_candidates or s.n_candidates
     mode = mode or s.mode
-    if mode not in ("para", "doc", "both"):
-        raise ValueError(f"mode must be para, doc or both, not {mode!r}")
+    if mode not in ("para", "doc", "both", "collage"):
+        raise ValueError(f"mode must be para, doc, both or collage, not {mode!r}")
     store = PersonStore(person)
     profile = store.load_profile()
     retriever = Retriever.load(store)
@@ -170,6 +197,13 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
 
     plan = neutralize(llm, doc)
     paras = doc.paragraphs
+    if mode == "collage":
+        from voice.collage.compose import collage_sections
+
+        runs = _split_long(_sections(doc), [len(p.text.split()) for p in paras], s.max_section_words)
+        units, section_out = collage_sections(llm, person, profile, scorer, doc, plan, runs, n,
+                                              s.collage_options_per_claim)
+        return _finish(doc, section_out, units, plan, llm, mode)
     sheet = render_profile_sheet(profile)
     doc_sem = embed_semantic([" ".join(p.text for p in paras)])[0]
 
@@ -259,6 +293,10 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
         section_out[run[0]] = res.chosen
         previous = res.chosen
 
+    return _finish(doc, section_out, units, plan, llm, mode)
+
+
+def _finish(doc: Document, section_out: dict[int, str], units: list, plan, llm, mode: str) -> RewriteResult:
     # Reassemble: rewritten runs in place; headings, lists, quotes, references untouched.
     out_blocks, pi = [], 0
     for b in doc.blocks:

@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+from pydantic import BaseModel, Field
 
 from eval.datasets import Author, load_wang, split_dev_test
 
@@ -60,6 +61,18 @@ def _paras(text: str) -> str:
     return "\n\n".join(p.strip() for p in text.split("\n") if p.strip())
 
 
+def _cap(a: Author, max_words: int) -> Author:
+    kept, total = [], 0
+    for t in a.profile_texts:
+        if total >= max_words:
+            break
+        kept.append(t)
+        total += len(t.split())
+    c = Author(a.id, a.dataset, kept, a.heldout, a.reserve)
+    c.cap = max_words  # names the person store apart from the uncapped one
+    return c
+
+
 def make_person(author: Author) -> str:
     """Build (once) a person store from the author's profile texts."""
     from voice.ingest.clean import mark_spans
@@ -69,9 +82,13 @@ def make_person(author: Author) -> str:
     from voice.retrieve.index import build_index
     from voice.store import PersonStore
 
-    person = f"{author.dataset}_{author.id}"
+    from voice.collage.bank import build_bank
+
+    person = f"{author.dataset}_{author.id}" + (f"_w{author.cap}" if getattr(author, "cap", None) else "")
     store = PersonStore(person)
     if store.profile_path.exists() and store.emb_path("style").exists():
+        if not store.emb_path("bank_text").exists():  # stores built before collage mode
+            build_bank(person, store.load_documents())
         return person
     docs = []
     for i, t in enumerate(author.profile_texts):
@@ -83,6 +100,7 @@ def make_person(author: Author) -> str:
     store.save_profile(build_profile(person, docs))
     store.save_chunks([c for d in docs for c in chunk_document(d)])
     build_index(person)
+    build_bank(person, docs)
     return person
 
 
@@ -122,8 +140,18 @@ def generate(cond: str, author: Author, idx: int, llm, cache: dict) -> str:
     raise ValueError(cond)
 
 
-def score(items: list[dict], authors: dict[str, Author], thresholds: dict) -> list[dict]:
+class Coherence(BaseModel):
+    score: int = Field(description="1 = disjointed or contradictory, 3 = readable with rough joins, "
+                                   "5 = reads as one coherent, natural piece.")
+
+
+COHERENCE_SYSTEM = ("You judge how coherent a text reads: do the sentences follow from each other, are "
+                    "there abrupt jumps, non sequiturs or contradictions? Ignore style and topic.")
+
+
+def score(items: list[dict], authors: dict[str, Author], thresholds: dict, llm=None) -> list[dict]:
     from eval.judges import luar_embed
+    from voice.collage.bank import ReuseIndex
     from voice.score.meaning import nli_scores
 
     refs = [[h.text for i, h in enumerate(authors[it["author"]].heldout) if i != it["idx"]][:8] for it in items]
@@ -136,6 +164,18 @@ def score(items: list[dict], authors: dict[str, Author], thresholds: dict) -> li
         if it["condition"] != "draft" and it["condition"] != "human" and it.get("draft"):
             f, b = nli_scores(it["draft"], [it["text"]])[0]
             it["nli"] = min(f, b)
+    # How much of each text is the author's own profile writing (4-gram runs).
+    reuse_idx = {aid: ReuseIndex(a.profile_texts) for aid, a in authors.items()}
+    for it in items:
+        it["reuse"] = reuse_idx[it["author"]].reuse_rate(it["text"])
+    if llm is not None:
+        def rate(it):
+            try:
+                it["coherence"] = llm.structured(COHERENCE_SYSTEM, f"<text>\n{it['text']}\n</text>", Coherence).score
+            except Exception as e:
+                print(f"!! coherence: {e}", flush=True)
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(rate, items))
     return items
 
 
@@ -148,6 +188,10 @@ def summarize(items: list[dict]) -> dict:
             "luar_pass_rate": float(np.mean([i["luar_pass"] for i in xs])),
             "luar_mean": float(np.mean([i["luar"] for i in xs])),
         }
+        out[cond]["reuse_mean"] = float(np.mean([i.get("reuse", 0.0) for i in xs]))
+        co = [i["coherence"] for i in xs if "coherence" in i]
+        if co:
+            out[cond]["coherence_mean"] = float(np.mean(co))
         nl = [i["nli"] for i in xs if "nli" in i]
         if nl:
             out[cond]["nli_mean"] = float(np.mean(nl))
@@ -163,6 +207,9 @@ def main():
     ap.add_argument("--conditions", default="human,draft,fewshot,system")
     ap.add_argument("--split", default="test", choices=["dev", "test", "all"])
     ap.add_argument("--workers", type=int, default=4, help="items processed in parallel (API-bound)")
+    ap.add_argument("--profile-words", type=int, default=0,
+                    help="cap each author's profile at about this many words (results kept apart as cond@wN)")
+    ap.add_argument("--coherence", action="store_true", help="also rate each output's coherence (1-5) with the LLM")
     args = ap.parse_args()
 
     os.environ["VOICE_HOME"] = str(PERSONS)
@@ -178,7 +225,13 @@ def main():
     all_authors = load_wang(args.dataset, n_authors=None)
     dev, test = split_dev_test(all_authors)
     pool = {"dev": dev, "test": test, "all": all_authors}[args.split][: args.n_authors]
+    if args.profile_words:
+        pool = [_cap(a, args.profile_words) for a in pool]
     authors = {a.id: a for a in pool}
+    tag = f"@w{args.profile_words}" if args.profile_words else ""
+
+    def ckey(cond: str) -> str:  # drafts and human texts do not depend on the profile
+        return cond if cond in ("draft", "human") else cond + tag
 
     runs = RESULTS / "runs"
     runs.mkdir(parents=True, exist_ok=True)
@@ -200,7 +253,7 @@ def main():
     def run_item(item, f):
         a, idx = item
         for cond in conds:  # sequential per item: fewshot/system need the draft first
-            key = (a.dataset, a.id, idx, cond)
+            key = (a.dataset, a.id, idx, ckey(cond))
             with lock:
                 have = key in cache
             if have:
@@ -213,7 +266,7 @@ def main():
             with lock:
                 cache[key] = text
                 f.write(json.dumps({"dataset": a.dataset, "author": a.id, "idx": idx,
-                                    "condition": cond, "text": text}) + "\n")
+                                    "condition": ckey(cond), "text": text}) + "\n")
                 f.flush()
                 while DETAILS:
                     with (runs / f"{args.dataset}_details.jsonl").open("a") as fd:
@@ -223,14 +276,14 @@ def main():
 
     with cache_path.open("a") as f, ThreadPoolExecutor(max_workers=args.workers) as ex:
         list(ex.map(lambda it: run_item(it, f), work))
-    items = [{"author": a.id, "idx": idx, "condition": cond, "text": cache[(a.dataset, a.id, idx, cond)],
+    items = [{"author": a.id, "idx": idx, "condition": ckey(cond), "text": cache[(a.dataset, a.id, idx, ckey(cond))],
               "draft": cache.get((a.dataset, a.id, idx, "draft"))}
-             for a, idx in work for cond in conds if (a.dataset, a.id, idx, cond) in cache]
-    items = score(items, authors, thresholds)
+             for a, idx in work for cond in conds if (a.dataset, a.id, idx, ckey(cond)) in cache]
+    items = score(items, authors, thresholds, llm if args.coherence else None)
     summary = summarize(items)
     if llm is not None:
         summary["api"] = {"calls": llm.usage.calls, "cost_usd_est": round(llm.usage.cost(), 3)}
-    out = RESULTS / f"run_{args.dataset}_{args.split}_{args.n_authors}x{args.per_author}.json"
+    out = RESULTS / f"run_{args.dataset}_{args.split}_{args.n_authors}x{args.per_author}{tag}.json"
     out.write_text(json.dumps({"summary": summary, "items": items}, indent=1))
     print(json.dumps(summary, indent=1))
 

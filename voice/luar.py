@@ -7,6 +7,8 @@ trust_remote_code. The revision is pinned so that code cannot change underneath 
 
 from __future__ import annotations
 
+import re
+
 from functools import lru_cache
 
 import numpy as np
@@ -30,10 +32,18 @@ def _luar():
     return tok, model.to("cpu"), "cpu"
 
 
+def normalize_ws(text: str) -> str:
+    """Collapse runs of spaces/tabs and blank lines. Whitespace is mostly an artifact of how a text
+    was stored (the blog corpus turned paragraph breaks into runs of spaces; .docx export adds its
+    own), and LUAR otherwise rewards copying it."""
+    text = re.sub(r"[ \t\u00a0]+", " ", text)
+    return re.sub(r" ?\n[ \n]*", "\n", text).strip()
+
+
 def _pieces(texts: list[str], tok, max_tokens: int = MAX_TOKENS) -> list[str]:
     """Split long texts into <= max_tokens pieces (LUAR's per-document limit)."""
     out = []
-    for t in texts:
+    for t in map(normalize_ws, texts):
         ids = tok(t, add_special_tokens=False)["input_ids"]
         for i in range(0, max(1, len(ids)), max_tokens - 2):
             out.append(tok.decode(ids[i : i + max_tokens - 2]))

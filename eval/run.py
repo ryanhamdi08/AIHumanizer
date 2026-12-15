@@ -4,7 +4,8 @@ Conditions:
   human    the real held-out text (upper bound; costs nothing)
   draft    an "AI draft" written from the held-out text's content summary (baseline 1)
   fewshot  5 random examples of the author + the draft -> rewrite (Wang et al. setup, baseline 3)
-  system   the voice pipeline rewriting the draft
+  system   the voice pipeline rewriting the draft (system_para / system_doc / system_both pin a mode;
+           a "+tag" suffix labels a variant, e.g. system_doc+pro run with VOICE_MODEL_GENERATE=deepseek-v4-pro)
 
     uv run python -m eval.run --dataset ccat50 --n-authors 5 --per-author 1 --conditions human,draft,fewshot,system
 
@@ -18,6 +19,8 @@ import argparse
 import json
 import os
 import random
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -94,8 +97,8 @@ def generate(cond: str, author: Author, idx: int, llm, cache: dict) -> str:
         return llm.text(DRAFT_SYSTEM, DRAFT_PROMPT.format(kind=kind, n=n, summary=h.summary), step="generate")
     draft = cache.get(key_draft) or generate("draft", author, idx, llm, cache)
     cache[key_draft] = draft
-    if cond == "fewshot":
-        rng = random.Random(hash((author.id, idx)) & 0xFFFF)
+    if cond.split("+", 1)[0] == "fewshot":
+        rng = random.Random(f"{author.id}/{idx}")  # stable across processes (str hash is salted)
         samples = rng.sample(author.profile_texts, min(5, len(author.profile_texts)))
         block = "\n\n".join(f"<sample>\n{t}\n</sample>" for t in samples)
         return llm.text(FEWSHOT_SYSTEM, FEWSHOT_PROMPT.format(samples=block, draft=draft), step="generate")
@@ -107,7 +110,9 @@ def generate(cond: str, author: Author, idx: int, llm, cache: dict) -> str:
         doc = load_text(_paras(draft), doc_id="draft", fmt="txt")
         blocks = [b.model_copy(update={"kind": "paragraph"}) if b.kind == "heading" else b for b in doc.blocks]
         # "system" = settings default (the original M1 runs were para mode); system_<mode> pins a mode.
-        mode = cond.split("_", 1)[1] if "_" in cond else None
+        # A "+tag" suffix only labels the run (e.g. system_doc+pro run with VOICE_MODEL_GENERATE set).
+        base = cond.split("+", 1)[0]
+        mode = base.split("_", 1)[1] if "_" in base else None
         res = rewrite_document(person, doc.model_copy(update={"blocks": blocks}), llm=llm, mode=mode)
         DETAILS.append({"dataset": author.dataset, "author": author.id, "idx": idx, "condition": cond,
                         "units": [{"unit": u.unit, "candidates": u.candidates, "style": u.style,
@@ -157,6 +162,7 @@ def main():
     ap.add_argument("--per-author", type=int, default=1)
     ap.add_argument("--conditions", default="human,draft,fewshot,system")
     ap.add_argument("--split", default="test", choices=["dev", "test", "all"])
+    ap.add_argument("--workers", type=int, default=4, help="items processed in parallel (API-bound)")
     args = ap.parse_args()
 
     os.environ["VOICE_HOME"] = str(PERSONS)
@@ -184,27 +190,42 @@ def main():
             cache[(r["dataset"], r["author"], r["idx"], r["condition"])] = r["text"]
 
     llm = None
-    items = []
-    with cache_path.open("a") as f:
-        for a in pool:
-            for idx in range(min(args.per_author, len(a.heldout))):
-                for cond in conds:
-                    key = (a.dataset, a.id, idx, cond)
-                    if key not in cache:
-                        if cond != "human" and llm is None:
-                            from voice.generate.llm import get_llm
+    if any(c != "human" for c in conds):
+        from voice.generate.llm import get_llm
 
-                            llm = get_llm()
-                        text = generate(cond, a, idx, llm, cache)
-                        cache[key] = text
-                        f.write(json.dumps({"dataset": a.dataset, "author": a.id, "idx": idx,
-                                            "condition": cond, "text": text}) + "\n")
-                        f.flush()
-                        while DETAILS:
-                            with (runs / f"{args.dataset}_details.jsonl").open("a") as fd:
-                                fd.write(json.dumps(DETAILS.pop()) + "\n")
-                    items.append({"author": a.id, "idx": idx, "condition": cond, "text": cache[key],
-                                  "draft": cache.get((a.dataset, a.id, idx, "draft"))})
+        llm = get_llm()
+    work = [(a, idx) for a in pool for idx in range(min(args.per_author, len(a.heldout)))]
+    lock = threading.Lock()
+
+    def run_item(item, f):
+        a, idx = item
+        for cond in conds:  # sequential per item: fewshot/system need the draft first
+            key = (a.dataset, a.id, idx, cond)
+            with lock:
+                have = key in cache
+            if have:
+                continue
+            try:
+                text = generate(cond, a, idx, llm, cache)
+            except Exception as e:  # one bad item must not sink a long run
+                print(f"!! {key}: {type(e).__name__}: {e}", flush=True)
+                continue
+            with lock:
+                cache[key] = text
+                f.write(json.dumps({"dataset": a.dataset, "author": a.id, "idx": idx,
+                                    "condition": cond, "text": text}) + "\n")
+                f.flush()
+                while DETAILS:
+                    with (runs / f"{args.dataset}_details.jsonl").open("a") as fd:
+                        fd.write(json.dumps(DETAILS.pop()) + "\n")
+                done = sum(1 for k in cache if k[0] == a.dataset)
+            print(f"done {cond} {a.id}/{idx} ({done} cached)", flush=True)
+
+    with cache_path.open("a") as f, ThreadPoolExecutor(max_workers=args.workers) as ex:
+        list(ex.map(lambda it: run_item(it, f), work))
+    items = [{"author": a.id, "idx": idx, "condition": cond, "text": cache[(a.dataset, a.id, idx, cond)],
+              "draft": cache.get((a.dataset, a.id, idx, "draft"))}
+             for a, idx in work for cond in conds if (a.dataset, a.id, idx, cond) in cache]
     items = score(items, authors, thresholds)
     summary = summarize(items)
     if llm is not None:

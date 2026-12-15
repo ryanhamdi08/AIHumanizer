@@ -12,6 +12,8 @@ provider's defaults below.
 
 from __future__ import annotations
 
+import threading
+
 import json
 import os
 import time
@@ -47,6 +49,9 @@ class LLMError(RuntimeError):
     pass
 
 
+_USAGE_LOCK = threading.Lock()
+
+
 @dataclass
 class Usage:
     input_tokens: int = 0  # uncached input
@@ -58,6 +63,10 @@ class Usage:
     by_model: dict = field(default_factory=dict)  # model -> [miss, hit, out, write]
 
     def add(self, model: str, miss: int, hit: int, out: int, seconds: float, write: int = 0) -> None:
+        with _USAGE_LOCK:
+            self._add(model, miss, hit, out, seconds, write)
+
+    def _add(self, model: str, miss: int, hit: int, out: int, seconds: float, write: int) -> None:
         self.calls += 1
         self.seconds += seconds
         self.input_tokens += miss

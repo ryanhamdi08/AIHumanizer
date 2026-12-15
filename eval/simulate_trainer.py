@@ -27,6 +27,8 @@ import argparse
 import json
 import os
 import random
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -238,6 +240,7 @@ def main():
     ap.add_argument("--profile-words", type=int, default=3000)
     ap.add_argument("--prompts", type=int, default=20)
     ap.add_argument("--mode", default="para")
+    ap.add_argument("--workers", type=int, default=4)
     args = ap.parse_args()
 
     os.environ["VOICE_HOME"] = str(PERSONS)
@@ -266,32 +269,46 @@ def main():
     info_path.mkdir(exist_ok=True)
 
     llm = get_llm()
-    items = []
+    lock = threading.Lock()
+    results: dict[str, list[dict]] = {}
+
     with (runs / f"sim_{args.dataset}.jsonl").open("a") as f:
         def put(key, text):
-            cache[key] = text
-            f.write(json.dumps({"dataset": key[0], "author": key[1], "idx": key[2], "condition": key[3],
-                                "text": text}) + "\n")
-            f.flush()
+            with lock:
+                cache[key] = text
+                f.write(json.dumps({"dataset": key[0], "author": key[1], "idx": key[2], "condition": key[3],
+                                    "text": text}) + "\n")
+                f.flush()
 
-        for a in pool:
-            info = prepare_author(a, llm, args.prompts, seed=hash(a.id) & 0xFFFF, info_path=info_path)
-            for idx in range(min(args.per_author, len(a.heldout))):
-                dkey = (a.dataset, a.id, idx, "draft")
-                if dkey not in cache:
-                    put(dkey, generate_baseline("draft", a, idx, llm, cache))
-                draft = cache[dkey]
-                for cond in CONDITIONS:
-                    key = (a.dataset, a.id, idx, f"sim{args.profile_words}_{args.mode}_{cond}")
-                    if key not in cache:
-                        doc = load_text(_paras(draft), doc_id="draft", fmt="txt")
-                        blocks = [b.model_copy(update={"kind": "paragraph"}) if b.kind == "heading" else b
-                                  for b in doc.blocks]
-                        res = rewrite_document(info["names"][cond], doc.model_copy(update={"blocks": blocks}),
-                                               llm=llm, mode=args.mode)
-                        put(key, res.text)
-                    items.append({"author": a.id, "idx": idx, "condition": cond, "text": cache[key],
-                                  "draft": draft, **{k: v for k, v in info.items() if k != "names"}})
+        def run_author(a: Author):
+            try:
+                info = prepare_author(a, llm, args.prompts, seed=int(a.id) % 65536 if a.id.isdigit() else 0,
+                                      info_path=info_path)
+                out = []
+                for idx in range(min(args.per_author, len(a.heldout))):
+                    dkey = (a.dataset, a.id, idx, "draft")
+                    if dkey not in cache:
+                        put(dkey, generate_baseline("draft", a, idx, llm, cache))
+                    draft = cache[dkey]
+                    for cond in CONDITIONS:
+                        key = (a.dataset, a.id, idx, f"sim{args.profile_words}_{args.mode}_{cond}")
+                        if key not in cache:
+                            doc = load_text(_paras(draft), doc_id="draft", fmt="txt")
+                            blocks = [b.model_copy(update={"kind": "paragraph"}) if b.kind == "heading" else b
+                                      for b in doc.blocks]
+                            res = rewrite_document(info["names"][cond], doc.model_copy(update={"blocks": blocks}),
+                                                   llm=llm, mode=args.mode)
+                            put(key, res.text)
+                        out.append({"author": a.id, "idx": idx, "condition": cond, "text": cache[key],
+                                    "draft": draft, **{k: v for k, v in info.items() if k != "names"}})
+                print(f"done author {a.id}", flush=True)
+                results[a.id] = out
+            except Exception as e:
+                print(f"!! author {a.id}: {type(e).__name__}: {e}", flush=True)
+
+        with ThreadPoolExecutor(max_workers=args.workers) as ex:
+            list(ex.map(run_author, pool))
+    items = [it for a in pool for it in results.get(a.id, [])]
 
     from eval.judges import luar_embed
 

@@ -43,6 +43,14 @@ def _pieces(texts: list[str], tok, max_tokens: int = MAX_TOKENS) -> list[str]:
 def luar_embed(episodes: list[list[str]], batch: int = 8) -> np.ndarray:
     """One 512-d vector per episode (a list of texts by one author). Each episode is cut into
     512-token pieces and padded/truncated to EPISODE pieces (repeating pieces if short)."""
+
+    from voice.models import MODEL_LOCK
+
+    with MODEL_LOCK:
+        return _luar_embed(episodes, batch)
+
+
+def _luar_embed(episodes: list[list[str]], batch: int) -> np.ndarray:
     import torch
 
     tok, model, device = _luar()

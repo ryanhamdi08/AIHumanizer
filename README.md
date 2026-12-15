@@ -49,7 +49,8 @@ Environment variables prefixed `VOICE_` (or a `.env` file), see `voice/config.py
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `VOICE_N_CANDIDATES` | 3 | Candidates per paragraph |
+| `VOICE_N_CANDIDATES` | 3 | Candidates per paragraph (para mode) or section (doc mode) |
+| `VOICE_MODE` | `para` | `para`: one paragraph at a time; `doc`: whole sections (~650 words) at a time with whole sample documents, free to re-paragraph; `both`: pool both and let the reranker choose. Also `voice rewrite --mode` |
 | `VOICE_PROVIDER` | `deepseek` | `deepseek` or `anthropic` |
 | `VOICE_MODEL_GENERATE` | provider default (`deepseek-flash` / `claude-opus-5-5`) | Model that writes candidates |
 | `VOICE_MODEL_NEUTRALIZE`, `VOICE_MODEL_CHECK` | provider default | Planning and meaning-check models (e.g. `deepseek-v4-pro` for a stricter check) |

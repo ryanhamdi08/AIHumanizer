@@ -96,6 +96,28 @@ def _sections(doc: Document) -> list[list[int]]:
     return runs
 
 
+def _split_long(runs: list[list[int]], words: list[int], max_words: int) -> list[list[int]]:
+    """Split runs longer than max_words into consecutive pieces of roughly equal size."""
+    out = []
+    for run in runs:
+        total = sum(words[i] for i in run)
+        if total <= max_words or len(run) == 1:
+            out.append(run)
+            continue
+        k = -(-total // max_words)  # number of pieces
+        target = total / k
+        piece, acc = [], 0
+        for i in run:
+            if piece and acc + words[i] / 2 > target:
+                out.append(piece)
+                piece, acc = [], 0
+            piece.append(i)
+            acc += words[i]
+        if piece:
+            out.append(piece)
+    return out
+
+
 def _merged_plan(pps: list[PlanParagraph]) -> PlanParagraph:
     claims, seen = [], set()
     for pp in pps:
@@ -171,7 +193,10 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
     units: list[ParagraphResult] = []
     section_out: dict[int, str] = {}  # first paragraph index of a run -> rewritten run text
     previous: str | None = None
-    for si, run in enumerate(_sections(doc)):
+    runs = _sections(doc)
+    if mode != "para":
+        runs = _split_long(runs, [len(p.text.split()) for p in paras], s.max_section_words)
+    for si, run in enumerate(runs):
         run_paras = [paras[i] for i in run]
         run_plan = [plan.paragraphs[i] for i in run]
         original = "\n\n".join(p.text for p in run_paras)

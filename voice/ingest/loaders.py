@@ -20,6 +20,9 @@ REFERENCE_HEADINGS = re.compile(
 )
 
 
+GENERIC_TITLES = {"word document", "document", "untitled", "untitled document", "microsoft word"}
+
+
 def load_path(path: Path) -> list[Document]:
     """Load one file, or every supported file under a directory."""
     path = Path(path).expanduser()
@@ -40,13 +43,13 @@ def load_path(path: Path) -> list[Document]:
         blocks, title = _load_pdf(path)
     else:
         raise ValueError(f"Unsupported file type: {path}")
-    blocks = mark_reference_sections(demote_fragments(blocks))
+    blocks = normalize_structure(blocks)
     doc_id = hashlib.sha1(str(path.resolve()).encode()).hexdigest()[:12]
     return [
         Document(
             id=doc_id,
             path=str(path),
-            title=title or path.stem,
+            title=title if title and title.strip().lower() not in GENERIC_TITLES else path.stem,
             timestamp=datetime.fromtimestamp(path.stat().st_mtime),
             blocks=[b for b in blocks if b.text.strip()],
         )
@@ -56,7 +59,7 @@ def load_path(path: Path) -> list[Document]:
 def load_text(text: str, doc_id: str = "input", fmt: str = "md") -> Document:
     """Load a pasted string (used for rewrite input)."""
     blocks, title = _load_markdown(text) if fmt == "md" else _load_text(text)
-    return Document(id=doc_id, title=title, blocks=mark_reference_sections(demote_fragments(blocks)))
+    return Document(id=doc_id, title=title, blocks=normalize_structure(blocks))
 
 
 # --- docx -------------------------------------------------------------------------------
@@ -265,6 +268,51 @@ def demote_fragments(blocks: list[Block], max_words: int = 10) -> list[Block]:
             b = b.model_copy(update={"kind": "heading", "level": 0})
         out.append(b)
     return out
+
+
+def demote_titles(blocks: list[Block], max_words: int = 12, prose_words: int = 30, lead: int = 8) -> list[Block]:
+    """Short paragraphs among the first few blocks, before the first real paragraph, are titles or
+    header lines even when they end in punctuation ("AI in Education, a Blessing or a Burden?").
+    Only applies when a real paragraph (prose_words+) follows; short-paragraph documents are left alone."""
+    first_prose = next((i for i, b in enumerate(blocks)
+                        if b.kind == "paragraph" and len(b.text.split()) >= prose_words), None)
+    if first_prose is None or first_prose > lead:
+        return blocks
+    return [b.model_copy(update={"kind": "heading", "level": 0})
+            if i < first_prose and b.kind == "paragraph" and len(b.text.split()) <= max_words else b
+            for i, b in enumerate(blocks)]
+
+
+# One bibliography entry: "Klein, Alyson. “Title.” ..." or "Org Name. “Title.” ...", with a quoted
+# title, a URL, a DOI, or "Accessed".
+_BIB_ENTRY = re.compile(
+    r"^(?:[A-Z][\w'’\-]+,\s+[A-Z][\w.'’\- ]*?\.|[A-Z][\w.&'’\- ]{2,60}?\.)\s"
+    r".*(?:[“\"][^”\"]{3,}[”\"]|https?://|\bdoi\b|\bAccessed\b)",
+    re.S,
+)
+
+
+def mark_trailing_bibliography(blocks: list[Block]) -> list[Block]:
+    """Paragraphs at the very end that look like bibliography entries become references, for
+    documents whose "Works Cited" heading was lost."""
+    out = list(blocks)
+    i = len(out) - 1
+    while i >= 0 and out[i].kind in ("paragraph", "references"):
+        b = out[i]
+        if b.kind == "paragraph":
+            if len(b.text.split()) > 80 or not _BIB_ENTRY.match(b.text.strip()):
+                break
+            out[i] = b.model_copy(update={"kind": "references"})
+        i -= 1
+    return out
+
+
+def normalize_structure(blocks: list[Block]) -> list[Block]:
+    """All structure heuristics, in order. Safe to re-run on stored documents."""
+    blocks = demote_fragments(blocks)
+    blocks = demote_titles(blocks)
+    blocks = mark_reference_sections(blocks)
+    return mark_trailing_bibliography(blocks)
 
 
 def mark_reference_sections(blocks: list[Block]) -> list[Block]:

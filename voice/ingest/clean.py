@@ -16,7 +16,8 @@ _AUTHOR = r"[A-Z][A-Za-z'\-]+(?:\s+(?:and|&)\s+[A-Z][A-Za-z'\-]+)?(?:\s+et\s+al\
 _YEAR = r"(?:1[5-9]\d\d|20\d\d)[a-z]?|n\.d\."
 _PAGES = r"(?:,?\s*(?:pp?\.|p\.)\s*\d+(?:[-–]\d+)?)?"
 PATTERNS: list[tuple[str, re.Pattern]] = [
-    ("url", re.compile(r"https?://\S+|www\.\S+")),
+    # URLs, without trailing sentence punctuation or an unbalanced closing bracket
+    ("url", re.compile(r"(?:https?://|www\.)[^\s<>\"]*[^\s<>\".,;:!?)\]]")),
     ("email", re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")),
     # (Smith 2020), (Smith & Jones, 2020, p. 4; Lee et al. 2019)
     (
@@ -28,6 +29,12 @@ PATTERNS: list[tuple[str, re.Pattern]] = [
     ),
     # Smith (2020) argues ... -> protect the "(2020)" part
     ("citation", re.compile(rf"(?<=[A-Za-z.] )\((?:{_YEAR}){_PAGES}\)")),
+    # Source attributions: (Chicago Booth Review), (Liang et al.), (arXiv 2507.17944), (OpenAI)
+    (
+        "citation",
+        re.compile(r"\((?=[^)]{2,60}\))(?:[A-Z][\w.&'\-]*|arXiv)"
+                   r"(?:,?\s+(?:[A-Z][\w.&'\-]*|et\s+al\.?|of|and|for|the|&|\d[\w./:\-]*))*\)"),
+    ),
     # [3], [3, 4], [3–7]
     ("citation", re.compile(r"\[\d+(?:\s*[-–,]\s*\d+)*\]")),
     # footnote markers: superscript digits, or ^1
@@ -72,6 +79,18 @@ def style_text(block: Block) -> str:
         out.append(PLACEHOLDER)
         last = s.end
     out.append(block.text[last:])
+    return "".join(out)
+
+
+def mask_spans(text: str) -> str:
+    """Plain text with protected spans replaced by the placeholder (same view as style_text)."""
+    spans = find_spans(text)
+    out, last = [], 0
+    for sp in spans:
+        out.append(text[last : sp.start])
+        out.append(PLACEHOLDER)
+        last = sp.end
+    out.append(text[last:])
     return "".join(out)
 
 

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from voice.ingest.clean import mask_spans
 from voice.profile.build import TYPICAL_PUNCT, habitual_phrases
 from voice.profile.features import ParaStats, analyze, mattr
 from voice.schema import Chunk, StyleProfile
@@ -89,7 +90,8 @@ class StyleScorer:
         self.pos_keys = [k for k in profile.posnoise_ngrams if len(k.split()) <= 3][:1500]
 
     def score(self, texts: list[str], style_emb: np.ndarray | None = None) -> list[StyleScore]:
-        stats = analyze(texts)
+        # Same view of the text as the profile: protected spans (citations, quotes, URLs) masked.
+        stats = analyze([mask_spans(t) for t in texts])
         out = []
         for i, (text, st) in enumerate(zip(texts, stats)):
             s = StyleScore()

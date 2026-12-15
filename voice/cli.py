@@ -44,8 +44,9 @@ def ingest(
 def profile(
     person: str,
     show: bool = typer.Option(True, help="Print the profile sheet."),
-    holdout: bool = typer.Option(True, help="Hold out recent documents for evaluation. "
-                                 "--no-holdout uses everything for the profile."),
+    holdout: bool = typer.Option(None, help="Hold out recent documents for evaluation. "
+                                 "--no-holdout uses everything for the profile. "
+                                 "Default: the choice from your last run (hold out if never set)."),
 ):
     """Split off held-out documents, build the style profile and retrieval chunks."""
     from voice.profile.build import render_profile_sheet
@@ -111,6 +112,24 @@ def rewrite(
         typer.echo(result.text)
     if diagnostics:
         typer.echo("\n--- diagnostics ---\n" + result.report())
+
+
+@app.command()
+def score(
+    person: str,
+    paths: list[Path] = typer.Argument(..., help="One or more texts to score (.md, .txt, .docx, .pdf)."),
+):
+    """How much does a text sound like you? Compares it with your own documents (runs locally)."""
+    from voice.check import score_text
+    from voice.ingest.loaders import load_path
+
+    for path in paths:
+        doc = load_path(path)[0]
+        text = "\n\n".join(p.text for p in doc.paragraphs)
+        typer.echo(f"== {path.name} ({len(text.split())} words)")
+        for line in score_text(person, text).lines():
+            typer.echo(line)
+        typer.echo("")
 
 
 @app.command()

@@ -97,3 +97,34 @@ def test_header_lines_are_not_paragraphs():
                     "This is the first real paragraph of the essay. It has sentences.", fmt="txt")
     assert len(doc.paragraphs) == 1
     assert sum(b.kind == "heading" and b.level == 0 for b in doc.blocks) >= 3
+
+
+def test_titles_and_trailing_bibliography():
+    from voice.ingest.loaders import normalize_structure
+    from voice.schema import Block
+
+    body = " ".join(["word"] * 40) + "."
+    blocks = [Block(kind="paragraph", text=t) for t in [
+        "Ryan Example", "11 September 2023", "AI in Education, a Blessing or a Burden?", body, body,
+        'Klein, Alyson. "Artificial Intelligence Is All Around Us." Education Week, 2023.',
+        "U.S. Office of Things. “A Report on Stuff.” 2021, https://example.gov/report.",
+    ]]
+    out = normalize_structure(blocks)
+    kinds = [b.kind for b in out]
+    assert kinds == ["heading", "heading", "heading", "paragraph", "paragraph", "references", "references"]
+
+
+def test_works_cited_heading_after_demotion():
+    from voice.ingest.loaders import load_text
+
+    body = " ".join(["word"] * 40) + "."
+    doc = load_text(f"{body}\n\nWorks Cited\n\nSmith, Ann. Some Book. Press, 2001.", doc_id="x", fmt="txt")
+    assert [b.kind for b in doc.blocks] == ["paragraph", "heading", "references"]
+
+
+def test_spans_attributions_and_urls():
+    from voice.ingest.clean import find_spans
+
+    t = "See (Chicago Booth Review) and (Liang et al.) at https://arxiv.org/pdf/2507.17944) now. I (honestly) agree."
+    got = [t[s.start : s.end] for s in find_spans(t)]
+    assert got == ["(Chicago Booth Review)", "(Liang et al.)", "https://arxiv.org/pdf/2507.17944"]

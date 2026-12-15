@@ -35,11 +35,17 @@ uv run voice ingest me ~/Documents/essays --genre essay   # .docx .md .txt .pdf,
 uv run voice profile me                                   # builds the profile (--no-holdout to use everything)
 uv run voice index me                                     # embeds paragraphs for retrieval
 uv run voice rewrite me draft.md -o draft.mine.md         # rewrite in your voice, with diagnostics
+uv run voice score me draft.md draft.mine.md               # how much each sounds like you, vs your own essays (local)
 uv run voice save-edit me draft.mine.md draft.fixed.md    # your corrections become training pairs
 uv run voice gaps me                                      # what your profile is missing
 uv run voice train me                                     # ~5 min of short prompts that fill those gaps
 uv run voice inspect me                                   # show the profile sheet
 ```
+
+`voice score` compares a text with your own documents using the LUAR authorship model: each of your
+documents is scored against the rest, which sets your normal range, and the text is placed in that
+range. It also lists the biggest measurable gaps (commas, sentence length, overused phrases). The
+rewriter never uses LUAR to pick candidates, so this is an independent check.
 
 Personal data lives in `~/.voice/` (outside the repo). Set `VOICE_HOME` to move it.
 

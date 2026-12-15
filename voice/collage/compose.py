@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from voice.collage.bank import BankSentence, ReuseIndex, load_bank, toks
 from voice.collage.retrieve import Options
-from voice.generate.llm import LLM, cached_system
+from voice.generate.llm import LLM, LLMError, cached_system
 from voice.generate.neutralize import DocumentPlan
 from voice.generate.prompts import REPAIR, repair_request, stable_system
 from voice.profile.build import habitual_phrases, render_profile_sheet
@@ -159,18 +159,35 @@ def collage_sections(llm: LLM, person: str, profile: StyleProfile, scorer: Style
                     k += 1
                     para_of_point[k] = pi
             req = _request(claims_by_para, bank, must_keep, phrases, previous, len(original.split()))
-            out = llm.structured(cached_system(COLLAGE_SYSTEM), req, CollageOut, step="generate", variant=v)
+            cap = 2000 + 6 * len(original.split())  # generous for the JSON; ends a degenerate loop early
+            out = llm.structured(cached_system(COLLAGE_SYSTEM), req, CollageOut, step="generate", variant=v,
+                                 max_tokens=cap)
             claims = [c for _, cs in claims_by_para for c, _ in cs]
             bad = _off_points(out, claims)
             if bad:  # one targeted redo of the points whose sentences changed the meaning
                 out = _redo(llm, req, out, bad, claims, v)
             hints = {p.sentence.strip(): p.source for p in out.sentences if p.source}
-            return _join(out, para_of_point), hints
+            return out, claims, para_of_point, hints
+
+        def safe_build(v: int):
+            try:
+                return build(v)
+            except LLMError as e:  # e.g. a variant that loops until max_tokens: drop it, keep the rest
+                return e
 
         with ThreadPoolExecutor(max_workers=n) as ex:
-            built = list(ex.map(build, range(n)))
-        candidates = [t for t, _ in built]
-        hints = [h for _, h in built]
+            tried = list(ex.map(safe_build, range(n)))
+        built = [b for b in tried if not isinstance(b, Exception)]
+        if not built:
+            raise tried[0]
+        outs = [b[0] for b in built]
+        claims, para_of_point = built[0][1], built[0][2]
+        candidates = [_join(o, para_of_point) for o in outs]
+        hints = [b[3] for b in built]
+        mosaic = _mosaic(outs, claims, index)
+        if mosaic is not None:
+            candidates.append(_join(mosaic, para_of_point))
+            hints.append({p.sentence.strip(): p.source for o in outs for p in o.sentences if p.source})
 
         merged = _merged_plan(run_plan)
         m = meaning.evaluate(llm, merged, original, candidates)
@@ -218,6 +235,44 @@ def _off_points(out: CollageOut, claims: list[str], threshold: float = 0.5) -> d
     return bad
 
 
+def _point_texts(out: CollageOut) -> dict[int, str]:
+    by_point: dict[int, list[str]] = {}
+    for p in out.sentences:
+        if p.sentence.strip():
+            by_point.setdefault(p.point, []).append(p.sentence.strip())
+    return {k: " ".join(v) for k, v in by_point.items()}
+
+
+def _mosaic(outs: list[CollageOut], claims: list[str], index: ReuseIndex, threshold: float = 0.5,
+            floor: float = 0.3) -> CollageOut | None:
+    """One more candidate, assembled point by point from the others (no extra LLM call).
+
+    Every candidate answers the same numbered points, so for each point we take the version
+    that says the point in both directions (local NLI) with the most of the person's own words.
+    A point no version says well enough falls back to the plain claim, which is safe for
+    meaning. Returns None when there is nothing to choose between."""
+    from voice.score.meaning import nli_scores
+
+    if len(outs) < 2 or not claims:
+        return None
+    texts = [_point_texts(o) for o in outs]
+    pieces: list[Piece] = []
+    for k, claim in enumerate(claims, 1):
+        opts = [(vi, t[k]) for vi, t in enumerate(texts) if t.get(k)]
+        if not opts:
+            pieces.append(Piece(point=k, source=None, sentence=claim))
+            continue
+        fb = nli_scores(claim, [t for _, t in opts])
+        scored = [(min(f, b), index.reuse_rate(t), vi, t) for (vi, t), (f, b) in zip(opts, fb)]
+        good = [x for x in scored if x[0] >= threshold]
+        best = max(good, key=lambda x: (x[1], x[0])) if good else max(scored, key=lambda x: x[0])
+        if best[0] < floor:
+            pieces.append(Piece(point=k, source=None, sentence=claim))
+            continue
+        pieces.extend(p for p in outs[best[2]].sentences if p.point == k)
+    return CollageOut(sentences=pieces)
+
+
 def _redo(llm: LLM, req: str, out: CollageOut, bad: dict[int, str], claims: list[str], v: int) -> CollageOut:
     tried = "\n".join(f"Point {p.point} ({p.source or 'new'}): {p.sentence}" for p in out.sentences if p.point in bad)
     issues = "\n".join(f"Point {k}: {why}. The point: {claims[k - 1]}" for k, why in sorted(bad.items()))
@@ -226,7 +281,8 @@ def _redo(llm: LLM, req: str, out: CollageOut, bad: dict[int, str], claims: list
                "more carefully or choose another source; if none can say exactly the point, set source to null "
                "and write it plainly in this person's manner. Return objects for these points only.")
     try:
-        fix = llm.structured(cached_system(COLLAGE_SYSTEM), fix_req, CollageOut, step="generate", variant=v)
+        fix = llm.structured(cached_system(COLLAGE_SYSTEM), fix_req, CollageOut, step="generate", variant=v,
+                             max_tokens=6000)
     except Exception:
         return out
     redone = {p.point for p in fix.sentences}

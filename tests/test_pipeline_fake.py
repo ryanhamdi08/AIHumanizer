@@ -32,7 +32,7 @@ class FakeLLM:
         self.usage = Usage()
         self.calls = []
 
-    def structured(self, system, user, schema, step="check", variant=0):
+    def structured(self, system, user, schema, step="check", variant=0, max_tokens=None):
         self.calls.append(("structured", schema.__name__))
         if schema is DocumentPlan:
             paras = re.findall(r"\[(\d+)\] (.+)", user)
@@ -163,6 +163,6 @@ def test_rewrite_collage(person):
     assert len(res.paragraphs) == 1  # one section
     p = res.paragraphs[0]
     assert p.unit == "section (collage)" and p.reuse is not None
-    assert len(p.candidates) == 2 and p.provenance
+    assert len(p.candidates) == 3 and p.provenance  # two variants + the per-point mosaic
     assert "Sources" in res.sources_markdown()
     print(res.report())

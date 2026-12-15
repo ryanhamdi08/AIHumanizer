@@ -86,11 +86,10 @@ The boundaries are starting guesses, from StyleTunedLM's crossover at about 56k 
 - Writing never leaves the machine unless the user chooses.
 
 ### Alternatives rejected
-1. **Snippet stitching or copy-based generation (CoG-style) as the main generator.**
-   - New content needs words the person never wrote (risk 1).
-   - Joins between copied fragments are visibly broken (risk 2); the CoG paper itself shows such seams.
-   - It needs a trained phrase encoder and access to model internals.
-   - We keep the useful part ("draw on real snippets") through retrieved exemplars, phrase slots and parallel pairs in the prompt.
+1. **Snippet stitching as the *only* generator (revised 2026-12-15).**
+   - The original objections still hold for raw stitching: new content needs words the person never wrote, and joins between copied fragments show seams.
+   - We now build a hybrid instead (collage mode, §12): whole sentences from the person's bank are retrieved by content and by skeleton (shape with topic words blanked), and the LLM swaps only the content words, Delete-Retrieve-Generate style (Li et al. 2018). Content that no sentence fits is written new and labelled as such.
+   - It needs no phrase encoder or model internals; provenance is checked in code.
 2. **kNN-LM decoding over a personal datastore.**
    - It needs hidden-state access and is about 8× slower.
    - It is documented to give *no* gain on open-ended generation.
@@ -659,3 +658,18 @@ Human ceiling: the real held-out blog posts pass the LUAR threshold 70% of the t
 - The M2b evaluation: simulated elicitation with a random-extra-writing control (`eval/simulate_trainer.py`).
 - Logging rewrite-time misses as gaps.
 - The full M2 phrase bank with LLM purpose tagging.
+
+### 2026-12-15: overnight measurements, and collage mode
+
+**Findings (blog dev, 10 authors × 2 posts):**
+- **Whitespace artifact.** The blog texts contain runs of spaces left over from flattened paragraph breaks. LUAR keys on them: 35% of few-shot outputs copied them, system outputs never did. LUAR input is now whitespace-normalized (`voice/luar.py:normalize_ws`) and the judge was recalibrated (threshold 0.709, AUC 0.874).
+- **Normalized LUAR:** human 0.761, few-shot 0.600 (meaning pass 60%), system_doc 0.560 (90%), doc + random samples 0.568 (95%), para 0.551 (100%), draft 0.506.
+- **Reranking is a dead end.** Oracle pick 0.526, random pick 0.480, current reranker 0.468, learned weights 0.473. Candidates are already about 0.47 before selection: the loss is in generation.
+- **The samples are the main factor.** Prompt ablation: few-shot variants 0.53–0.57 whatever the framing; putting the system's own samples into the few-shot prompt drops it to 0.51.
+- **Trainer (M2b) unmet.** Simulated elicitation: base 0.503, targeted 0.499, random extra writing 0.495 (rerun SD 0.05). Elicited fragments chosen as document samples had made it worse (−0.015); they are now excluded from document samples.
+
+**Collage mode** (`voice/collage/`, `voice rewrite --mode collage --sources`):
+- **Bank.** Every sentence (4–60 words, no quotes or citations) of the profile documents, with position, paragraph role, purpose tags and a skeleton (topic words → [N]/[A]/[V] via spaCy and wordfreq). Text and skeleton embeddings. Built by `voice index` and profile rebuilds.
+- **Retrieval.** Per claim: 0.6·text similarity + 0.4·skeleton similarity, plus purpose and role bonuses, MMR for variety, 8 options.
+- **Composer.** One structured call per section: for each point, choose a source and change as few words as possible. Per-point NLI check and one targeted redo; then the usual meaning gate and repair.
+- **Provenance.** Code labels each output sentence verbatim / adapted (≥ 50% token overlap with a bank sentence) / new; reuse rate = share of output tokens in 4-grams found in the person's writing. `--sources` writes the scrapbook view.

@@ -33,8 +33,9 @@ Local models (style embeddings, NLI meaning check, LUAR judge) download from Hug
 ```bash
 uv run voice ingest me ~/Documents/essays --genre essay   # .docx .md .txt .pdf, files or folders
 uv run voice profile me                                   # builds the profile (--no-holdout to use everything)
-uv run voice index me                                     # embeds paragraphs for retrieval
+uv run voice index me                                     # embeds paragraphs and builds the sentence bank
 uv run voice rewrite me draft.md -o draft.mine.md         # rewrite in your voice, with diagnostics
+uv run voice rewrite me draft.md --mode collage --sources # rebuild from your own sentences; writes a sources file
 uv run voice score me draft.md draft.mine.md               # how much each sounds like you, vs your own essays (local)
 uv run voice save-edit me draft.mine.md draft.fixed.md    # your corrections become training pairs
 uv run voice gaps me                                      # what your profile is missing
@@ -47,6 +48,13 @@ documents is scored against the rest, which sets your normal range, and the text
 range. It also lists the biggest measurable gaps (commas, sentence length, overused phrases). The
 rewriter never uses LUAR to pick candidates, so this is an independent check.
 
+**Collage mode** rebuilds the draft from your own sentences instead of writing new prose. For each
+point in the draft it finds sentences you wrote that do a similar job (by content and by sentence
+shape), and the model swaps in the new content while changing as few of your words as it can. A
+point nothing fits is written fresh. `--sources` writes `<output>.sources.md`, which marks every
+sentence as verbatim, adapted (with the document it came from) or new, plus the share of your own
+words. It works better the more writing you have imported.
+
 Personal data lives in `~/.voice/` (outside the repo). Set `VOICE_HOME` to move it.
 
 ## Settings
@@ -56,7 +64,7 @@ Environment variables prefixed `VOICE_` (or a `.env` file), see `voice/config.py
 | Variable | Default | Meaning |
 |---|---|---|
 | `VOICE_N_CANDIDATES` | 3 | Candidates per paragraph (para mode) or section (doc mode) |
-| `VOICE_MODE` | `para` | `para`: one paragraph at a time; `doc`: whole sections (~650 words) at a time with whole sample documents, free to re-paragraph; `both`: pool both and let the reranker choose. Also `voice rewrite --mode` |
+| `VOICE_MODE` | `para` | `para`: one paragraph at a time; `doc`: whole sections (~650 words) at a time with whole sample documents, free to re-paragraph; `both`: pool both and let the reranker choose; `collage`: rebuild from your own sentences. Also `voice rewrite --mode` |
 | `VOICE_PROVIDER` | `deepseek` | `deepseek` or `anthropic` |
 | `VOICE_MODEL_GENERATE` | provider default (`deepseek-flash` / `claude-opus-5-5`) | Model that writes candidates |
 | `VOICE_MODEL_NEUTRALIZE`, `VOICE_MODEL_CHECK` | provider default | Planning and meaning-check models (e.g. `deepseek-v4-pro` for a stricter check) |

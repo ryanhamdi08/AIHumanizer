@@ -73,8 +73,20 @@ def _cap(a: Author, max_words: int) -> Author:
     return c
 
 
+_PERSON_LOCKS: dict[str, threading.Lock] = {}
+_PERSON_LOCKS_GUARD = threading.Lock()
+
+
 def make_person(author: Author) -> str:
-    """Build (once) a person store from the author's profile texts."""
+    """Build (once) a person store from the author's profile texts. Safe across worker threads."""
+    key = f"{author.dataset}_{author.id}_{getattr(author, 'cap', None)}"
+    with _PERSON_LOCKS_GUARD:
+        lock = _PERSON_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        return _make_person(author)
+
+
+def _make_person(author: Author) -> str:
     from voice.ingest.clean import mark_spans
     from voice.ingest.loaders import load_text
     from voice.ingest.segment import chunk_document

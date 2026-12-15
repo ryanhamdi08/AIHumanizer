@@ -93,7 +93,8 @@ class LLM:
     def text(self, system, user: str, step: str = "generate", variant: int = 0) -> str:
         raise NotImplementedError
 
-    def structured(self, system, user: str, schema: type[T], step: str = "check", variant: int = 0) -> T:
+    def structured(self, system, user: str, schema: type[T], step: str = "check", variant: int = 0,
+                   max_tokens: int | None = None) -> T:
         """`variant` varies sampling across candidates where the provider allows it."""
         raise NotImplementedError
 
@@ -187,7 +188,7 @@ class DeepSeekLLM(LLM):
         self.usage.add(model, miss, hit, u.completion_tokens or 0, time.time() - t0)
         choice = resp.choices[0]
         if choice.finish_reason == "length":
-            raise LLMError("DeepSeek response was cut off (max_tokens).")
+            raise LLMError(f"DeepSeek response was cut off (max_tokens, step={step}, {u.completion_tokens} tokens out).")
         return (choice.message.content or "").strip()
 
     def text(self, system, user: str, step: str = "generate", variant: int = 0) -> str:
@@ -199,7 +200,8 @@ class DeepSeekLLM(LLM):
         messages = [{"role": "system", "content": flatten_system(system)}, {"role": "user", "content": user}]
         return self._call(step, messages, max_tokens=8000, **kw)
 
-    def structured(self, system, user: str, schema: type[T], step: str = "check", variant: int = 0) -> T:
+    def structured(self, system, user: str, schema: type[T], step: str = "check", variant: int = 0,
+                   max_tokens: int | None = None) -> T:
         messages = [
             {"role": "system", "content": flatten_system(system) + _json_instructions(schema)},
             {"role": "user", "content": user},
@@ -210,7 +212,7 @@ class DeepSeekLLM(LLM):
         last = ""
         for _attempt in range(3):
             raw = self._call(step, messages, response_format={"type": "json_object"},
-                             max_tokens=16000, **kw)
+                             max_tokens=max_tokens or 16000, **kw)
             last = raw
             if raw.strip():
                 try:
@@ -279,7 +281,8 @@ class AnthropicLLM(LLM):
         resp = self._call(step, system, [{"role": "user", "content": user}])
         return "".join(b.text for b in resp.content if b.type == "text").strip()
 
-    def structured(self, system, user: str, schema: type[T], step: str = "check", variant: int = 0) -> T:
+    def structured(self, system, user: str, schema: type[T], step: str = "check", variant: int = 0,
+                   max_tokens: int | None = None) -> T:
         resp = self._call(step, system, [{"role": "user", "content": user}], output_format=schema)
         if resp.parsed_output is None:
             raise LLMError("Structured output could not be parsed.")

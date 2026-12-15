@@ -103,12 +103,30 @@ not support. Differences in tone, word choice, sentence order, or emphasis are f
 reported. Be strict about facts, numbers, scope, hedges ("some" vs "all"), and negation."""
 
 
-def check_claims(llm: LLM, pp: PlanParagraph, candidates: list[str]) -> list[ClaimVerdict]:
+def check_claims(llm: LLM, pp: PlanParagraph, candidates: list[str]) -> list[ClaimVerdict | None]:
+    """One checklist call for all candidates. If it fails (e.g. the JSON runs away until the token
+    cap, seen on very repetitive text), each candidate is checked alone; a candidate whose check
+    still fails gets None and is judged on NLI and must-keep strings only."""
+    from voice.generate.llm import LLMError
+
     claims = "\n".join(f"{c.id}: {c.text}" for c in pp.claims)
-    cands = "\n\n".join(f"<candidate n=\"{i}\">\n{c}\n</candidate>" for i, c in enumerate(candidates))
-    res = llm.structured(CHECK_SYSTEM, f"<claims>\n{claims}\n</claims>\n\n{cands}", ClaimCheck, step="check")
-    by_n = {v.candidate: v for v in res.verdicts}
-    return [by_n.get(i, ClaimVerdict(candidate=i, missing_claim_ids=[], added_content=[]))
+
+    def ask(cs: list[tuple[int, str]]) -> dict[int, ClaimVerdict]:
+        cands = "\n\n".join(f"<candidate n=\"{i}\">\n{c}\n</candidate>" for i, c in cs)
+        res = llm.structured(CHECK_SYSTEM, f"<claims>\n{claims}\n</claims>\n\n{cands}", ClaimCheck, step="check",
+                             max_tokens=1500 + 1000 * len(cs))
+        return {v.candidate: v for v in res.verdicts}
+
+    try:
+        by_n = ask(list(enumerate(candidates)))
+    except LLMError:
+        by_n = {}
+        for i, c in enumerate(candidates):
+            try:
+                by_n.update({k: v for k, v in ask([(i, c)]).items() if k == i})
+            except LLMError:
+                by_n[i] = None
+    return [by_n[i] if i in by_n else ClaimVerdict(candidate=i, missing_claim_ids=[], added_content=[])
             for i in range(len(candidates))]
 
 

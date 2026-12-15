@@ -21,7 +21,9 @@ from voice.generate.llm import LLM, cached_system, get_llm
 from voice.generate.neutralize import DocumentPlan, PlanParagraph, neutralize
 from voice.generate.prompts import (
     REPAIR,
+    LITE_SYSTEM,
     document_exemplar_block,
+    lite_section_request,
     exemplar_block,
     paragraph_request,
     repair_request,
@@ -187,7 +189,9 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
                 para_sets[(v, role)] = exemplar_block(ex, variant_pairs(v))
     if mode in ("doc", "both"):
         for v in range(n):
-            docs = retriever.select_documents(query_semantic=doc_sem, k=s.n_exemplar_docs, seed=v)
+            docs = retriever.select_documents(query_semantic=doc_sem, k=s.n_exemplar_docs, seed=v,
+                                              policy=s.exemplar_select,
+                                              max_words_each=1500 if s.exemplar_select == "random" else 700)
             doc_sets[v] = document_exemplar_block(docs, variant_pairs(v))
 
     units: list[ParagraphResult] = []
@@ -218,10 +222,14 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
                 previous = para_results[-1].chosen
                 continue
 
-        request = section_request(run_plan, len(original.split()), previous, plan.genre)
+        lite = s.prompt == "lite"
+        if lite:
+            request = lite_section_request(original, previous)
+        else:
+            request = section_request(run_plan, len(original.split()), previous, plan.genre)
 
-        def gen(v: int, request=request) -> str:
-            system = cached_system(doc_stable) + cached_system(doc_sets[v])
+        def gen(v: int, request=request, lite=lite) -> str:
+            system = cached_system(LITE_SYSTEM if lite else doc_stable) + cached_system(doc_sets[v])
             return _clean_output(llm.text(system, request, step="generate", variant=v))
 
         with ThreadPoolExecutor(max_workers=n) as ex:

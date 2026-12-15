@@ -76,12 +76,19 @@ class Retriever:
         max_words_each: int = 700,
         topic_penalty: float = 0.5,
         mmr_lambda: float = 0.7,
+        policy: str = "typical",
     ) -> list[str]:
         """Pick k whole documents (as excerpts of up to `max_words_each` words, cut at paragraph
         boundaries). Same policy as `select`: typical, diverse, not on the input's topic."""
         by_doc: dict[str, list[int]] = {}
         for i, c in enumerate(self.chunks):
-            by_doc.setdefault(c.doc_id, []).append(i)
+            # Trainer answers are fragments, not documents: they inform statistics and the
+            # phrase bank but make poor whole-document samples.
+            if c.source != "elicited":
+                by_doc.setdefault(c.doc_id, []).append(i)
+        if not by_doc:
+            for i, c in enumerate(self.chunks):
+                by_doc.setdefault(c.doc_id, []).append(i)
         ids = list(by_doc)
         if not ids:
             return []
@@ -100,6 +107,9 @@ class Retriever:
 
         chosen: list[int] = []
         cand = list(range(len(ids)))
+        if policy == "random":
+            chosen = [int(j) for j in np.random.default_rng(seed + 7).permutation(len(ids))[:k]]
+            cand = []
         while cand and len(chosen) < k:
             if chosen:
                 sim = style[cand] @ style[chosen].T

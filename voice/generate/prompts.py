@@ -46,6 +46,22 @@ def document_exemplar_block(docs: list[str], pairs: list[ParallelPair]) -> str:
     return "\n\n".join(parts)
 
 
+LITE_SYSTEM = "You imitate the writing style of specific authors."
+
+
+def lite_section_request(original: str, previous: str | None) -> str:
+    """Few-shot style request: the draft text itself, no claim list, no statistics."""
+    parts = []
+    if previous:
+        parts.append(f"<previous_section_already_rewritten>\n{previous}\n</previous_section_already_rewritten>")
+    parts.append(
+        "Rewrite the text below so it reads as if the author of the writing samples wrote it. Keep all of "
+        "its content, names, numbers and quotations. Separate paragraphs with a blank line. Output only "
+        f"the rewritten text.\n\n<text>\n{original}\n</text>"
+    )
+    return "\n\n".join(parts)
+
+
 def section_request(pps: list[PlanParagraph], original_words: int, previous: str | None,
                     genre: str) -> str:
     """Ask for a whole section (all paragraphs between two headings) in one go."""

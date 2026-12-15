@@ -241,6 +241,7 @@ def main():
     ap.add_argument("--prompts", type=int, default=20)
     ap.add_argument("--mode", default="para")
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--tag", default="", help="label for a rerun; kept apart in the cache and output name")
     args = ap.parse_args()
 
     os.environ["VOICE_HOME"] = str(PERSONS)
@@ -291,7 +292,7 @@ def main():
                         put(dkey, generate_baseline("draft", a, idx, llm, cache))
                     draft = cache[dkey]
                     for cond in CONDITIONS:
-                        key = (a.dataset, a.id, idx, f"sim{args.profile_words}_{args.mode}_{cond}")
+                        key = (a.dataset, a.id, idx, f"sim{args.profile_words}_{args.mode}_{cond}" + (f"+{args.tag}" if args.tag else ""))
                         if key not in cache:
                             doc = load_text(_paras(draft), doc_id="draft", fmt="txt")
                             blocks = [b.model_copy(update={"kind": "paragraph"}) if b.kind == "heading" else b
@@ -332,7 +333,7 @@ def main():
                                               "n": len(d)}
     summary["elicited_words_mean"] = float(np.mean([i["elicited_words"] for i in items]))
     summary["api_cost_usd_est"] = round(llm.usage.cost(), 3)
-    out = RESULTS / f"sim_trainer_{args.dataset}_{args.split}_{args.n_authors}x{args.per_author}_{args.mode}.json"
+    out = RESULTS / f"sim_trainer_{args.dataset}_{args.split}_{args.n_authors}x{args.per_author}_{args.mode}{'_' + args.tag if args.tag else ''}.json"
     out.write_text(json.dumps({"args": vars(args), "summary": summary, "items": items}, indent=1))
     print(json.dumps(summary, indent=1))
 

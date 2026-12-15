@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     n_exemplars: int = 5  # exemplar paragraphs per prompt (para mode)
     n_exemplar_docs: int = 4  # sample documents per prompt (doc mode)
     mode: str = "para"  # para | doc | both (see voice/generate/compose.py)
+    # Section prompt in doc mode: full (profile sheet + rules + claim list) or lite (writing samples
+    # + the draft text itself, as in the few-shot baseline; meaning is still gated afterwards)
+    prompt: str = "full"
+    # Doc mode sample choice: typical (style-central, diverse, off-topic) or random whole documents
+    exemplar_select: str = "typical"
     max_section_words: int = 650  # doc mode: longer runs of paragraphs are split into pieces
     max_copy_span: int = 8  # tokens; longer verbatim spans from the corpus are penalized
 

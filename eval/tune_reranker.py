@@ -133,6 +133,12 @@ def main():
     report["oracle_passing"] = float(np.mean([y[ok].max() if ok.any() else y.max() for y, ok in zip(y_list, ok_list)]))
     report["random"] = float(np.mean([y.mean() for y in y_list]))
     report["current"] = float(np.mean([y[u["chosen_idx"]] for y, u in zip(y_list, units)]))
+    # Each term alone (sign: higher is better for similarities, lower for gaps/divergences).
+    report["single_term"] = {}
+    for j, t in enumerate(TERMS):
+        sign = 1.0 if t in ("style_cos", "ngram_coverage") else -1.0
+        report["single_term"][t] = float(np.mean([y[pick(sign * X[:, j], ok)]
+                                                   for X, y, ok in zip(X_list, y_list, ok_list)]))
     report["current_pass_rate"] = float(np.mean([y[u["chosen_idx"]] >= thr for y, u in zip(y_list, units)]))
 
     # Per-term within-unit correlation with LUAR (sign tells whether the term helps).

@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+eval/data/
+eval/results/*.json
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+# personal writing, never commit
+voice-samples/
+draft*.md
+eval/results/runs/

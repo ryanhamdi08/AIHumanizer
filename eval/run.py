@@ -1,0 +1,205 @@
+"""Run baselines and the system on evaluation authors, then score with held-out judges (M0/M1).
+
+Conditions:
+  human    the real held-out text (upper bound; costs nothing)
+  draft    an "AI draft" written from the held-out text's content summary (baseline 1)
+  fewshot  5 random examples of the author + the draft -> rewrite (Wang et al. setup, baseline 3)
+  system   the voice pipeline rewriting the draft
+
+    uv run python -m eval.run --dataset ccat50 --n-authors 5 --per-author 1 --conditions human,draft,fewshot,system
+
+Outputs are cached in eval/results/runs/<dataset>.jsonl, so reruns only do missing work.
+API cost scales with authors x texts; start small.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+from pathlib import Path
+
+import numpy as np
+
+from eval.datasets import Author, load_wang, split_dev_test
+
+ROOT = Path(__file__).parent
+RESULTS = ROOT / "results"
+PERSONS = ROOT / "data" / "persons"
+GENRE = {"ccat50": "article", "blog": "blog", "enron": "other", "reddit": "other"}
+
+DRAFT_SYSTEM = "You are a helpful writing assistant."
+DRAFT_PROMPT = """Write a {kind} of about {n} words that covers this content. Write it as a finished \
+piece, in paragraphs, with no title or preamble.
+
+Content:
+{summary}"""
+
+FEWSHOT_SYSTEM = "You imitate the writing style of specific authors."
+FEWSHOT_PROMPT = """Here are writing samples by one author:
+
+{samples}
+
+Rewrite the text below so it reads as if this author wrote it. Keep all of its content. Output only \
+the rewritten text.
+
+<text>
+{draft}
+</text>"""
+
+
+def _paras(text: str) -> str:
+    """Wang et al. texts use single newlines between paragraphs."""
+    return "\n\n".join(p.strip() for p in text.split("\n") if p.strip())
+
+
+def make_person(author: Author) -> str:
+    """Build (once) a person store from the author's profile texts."""
+    from voice.ingest.clean import mark_spans
+    from voice.ingest.loaders import load_text
+    from voice.ingest.segment import chunk_document
+    from voice.profile.build import build_profile
+    from voice.retrieve.index import build_index
+    from voice.store import PersonStore
+
+    person = f"{author.dataset}_{author.id}"
+    store = PersonStore(person)
+    if store.profile_path.exists() and store.emb_path("style").exists():
+        return person
+    docs = []
+    for i, t in enumerate(author.profile_texts):
+        d = load_text(_paras(t), doc_id=f"{i:04d}", fmt="txt")
+        blocks = [b.model_copy(update={"kind": "paragraph"}) if b.kind == "heading" else b for b in d.blocks]
+        d = d.model_copy(update={"blocks": blocks, "genre": GENRE.get(author.dataset, "other")})
+        docs.append(mark_spans(d))
+    store.save_documents(docs)
+    store.save_profile(build_profile(person, docs))
+    store.save_chunks([c for d in docs for c in chunk_document(d)])
+    build_index(person)
+    return person
+
+
+def generate(cond: str, author: Author, idx: int, llm, cache: dict) -> str:
+    h = author.heldout[idx]
+    key_draft = (author.dataset, author.id, idx, "draft")
+    if cond == "human":
+        return h.text
+    if cond == "draft":
+        n = len(h.text.split())
+        kind = "news article" if author.dataset == "ccat50" else "blog post"
+        return llm.text(DRAFT_SYSTEM, DRAFT_PROMPT.format(kind=kind, n=n, summary=h.summary), step="generate")
+    draft = cache.get(key_draft) or generate("draft", author, idx, llm, cache)
+    cache[key_draft] = draft
+    if cond == "fewshot":
+        rng = random.Random(hash((author.id, idx)) & 0xFFFF)
+        samples = rng.sample(author.profile_texts, min(5, len(author.profile_texts)))
+        block = "\n\n".join(f"<sample>\n{t}\n</sample>" for t in samples)
+        return llm.text(FEWSHOT_SYSTEM, FEWSHOT_PROMPT.format(samples=block, draft=draft), step="generate")
+    if cond == "system":
+        from voice.generate.compose import rewrite_document
+        from voice.ingest.loaders import load_text
+
+        person = make_person(author)
+        doc = load_text(_paras(draft), doc_id="draft", fmt="txt")
+        blocks = [b.model_copy(update={"kind": "paragraph"}) if b.kind == "heading" else b for b in doc.blocks]
+        return rewrite_document(person, doc.model_copy(update={"blocks": blocks}), llm=llm).text
+    raise ValueError(cond)
+
+
+def score(items: list[dict], authors: dict[str, Author], thresholds: dict) -> list[dict]:
+    from eval.judges import luar_embed
+    from voice.score.meaning import nli_scores
+
+    refs = [[h.text for i, h in enumerate(authors[it["author"]].heldout) if i != it["idx"]][:8] for it in items]
+    R = luar_embed(refs)
+    Q = luar_embed([[it["text"]] for it in items])
+    for it, r, q in zip(items, R, Q):
+        it["luar"] = float(q @ r)
+        it["luar_pass"] = it["luar"] >= thresholds["luar"]["threshold"]
+    for it in items:
+        if it["condition"] in ("fewshot", "system") and it.get("draft"):
+            f, b = nli_scores(it["draft"], [it["text"]])[0]
+            it["nli"] = min(f, b)
+    return items
+
+
+def summarize(items: list[dict]) -> dict:
+    out = {}
+    for cond in sorted({i["condition"] for i in items}):
+        xs = [i for i in items if i["condition"] == cond]
+        out[cond] = {
+            "n": len(xs),
+            "luar_pass_rate": float(np.mean([i["luar_pass"] for i in xs])),
+            "luar_mean": float(np.mean([i["luar"] for i in xs])),
+        }
+        nl = [i["nli"] for i in xs if "nli" in i]
+        if nl:
+            out[cond]["nli_mean"] = float(np.mean(nl))
+            out[cond]["meaning_pass_rate"] = float(np.mean([v >= 0.5 for v in nl]))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dataset", default="ccat50")
+    ap.add_argument("--n-authors", type=int, default=5)
+    ap.add_argument("--per-author", type=int, default=1)
+    ap.add_argument("--conditions", default="human,draft,fewshot,system")
+    ap.add_argument("--split", default="test", choices=["dev", "test", "all"])
+    args = ap.parse_args()
+
+    os.environ["VOICE_HOME"] = str(PERSONS)
+    from voice.config import get_settings
+
+    get_settings.cache_clear()
+    conds = args.conditions.split(",")
+    cal_path = RESULTS / f"calibration_{args.dataset}.json"
+    if not cal_path.exists():
+        raise SystemExit(f"Run `python -m eval.calibrate --dataset {args.dataset}` first.")
+    thresholds = json.loads(cal_path.read_text())
+
+    all_authors = load_wang(args.dataset, n_authors=None)
+    dev, test = split_dev_test(all_authors)
+    pool = {"dev": dev, "test": test, "all": all_authors}[args.split][: args.n_authors]
+    authors = {a.id: a for a in pool}
+
+    runs = RESULTS / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    cache_path = runs / f"{args.dataset}.jsonl"
+    cache: dict = {}
+    if cache_path.exists():
+        for line in cache_path.read_text().splitlines():
+            r = json.loads(line)
+            cache[(r["dataset"], r["author"], r["idx"], r["condition"])] = r["text"]
+
+    llm = None
+    items = []
+    with cache_path.open("a") as f:
+        for a in pool:
+            for idx in range(min(args.per_author, len(a.heldout))):
+                for cond in conds:
+                    key = (a.dataset, a.id, idx, cond)
+                    if key not in cache:
+                        if cond != "human" and llm is None:
+                            from voice.generate.llm import get_llm
+
+                            llm = get_llm()
+                        text = generate(cond, a, idx, llm, cache)
+                        cache[key] = text
+                        f.write(json.dumps({"dataset": a.dataset, "author": a.id, "idx": idx,
+                                            "condition": cond, "text": text}) + "\n")
+                        f.flush()
+                    items.append({"author": a.id, "idx": idx, "condition": cond, "text": cache[key],
+                                  "draft": cache.get((a.dataset, a.id, idx, "draft"))})
+    items = score(items, authors, thresholds)
+    summary = summarize(items)
+    if llm is not None:
+        summary["api"] = {"calls": llm.usage.calls, "cost_usd_est": round(llm.usage.cost(), 3)}
+    out = RESULTS / f"run_{args.dataset}_{args.split}_{args.n_authors}x{args.per_author}.json"
+    out.write_text(json.dumps({"summary": summary, "items": items}, indent=1))
+    print(json.dumps(summary, indent=1))
+
+
+if __name__ == "__main__":
+    main()

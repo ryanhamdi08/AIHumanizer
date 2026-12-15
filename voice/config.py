@@ -1,0 +1,56 @@
+"""Settings, read from environment variables prefixed VOICE_ (or a .env file)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="VOICE_", env_file=".env", extra="ignore")
+
+    # Where person stores live. Outside the repo by default so personal writing is never committed.
+    home: Path = Path.home() / ".voice"
+
+    # LLM provider: "deepseek" or "anthropic" (local MLX arrives in M3).
+    provider: str = "deepseek"
+    local_only: bool = False  # True: never send text to an API
+    deepseek_api_key: str | None = Field(default=None, validation_alias="DEEPSEEK_API_KEY")
+
+    # Model per step; None = the provider's default (see voice/generate/llm.py DEFAULT_MODELS).
+    model_generate: str | None = None
+    model_neutralize: str | None = None
+    model_check: str | None = None
+    # Reasoning effort per step: none | low | medium | high. DeepSeek: "none" = non-thinking mode
+    # (faster, cheaper, honours temperature). Claude: "none" is treated as "low".
+    effort_generate: str = "none"
+    effort_neutralize: str = "none"
+    effort_check: str = "low"
+
+    # Rewrite pipeline
+    n_candidates: int = 3  # prompt variants per paragraph
+    n_exemplars: int = 5  # exemplar paragraphs per prompt
+    max_copy_span: int = 8  # tokens; longer verbatim spans from the corpus are penalized
+
+    # Profile
+    elicited_weight: float = 0.5
+    holdout_fraction: float = 0.2
+
+    # Local models (judges, embeddings)
+    style_model: str = "StyleDistance/styledistance"
+    semantic_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    nli_model: str = "cross-encoder/nli-deberta-v3-base"
+    device: str = "mps"
+
+    def person_dir(self, person: str) -> Path:
+        d = self.home / "people" / person
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

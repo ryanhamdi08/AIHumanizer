@@ -49,9 +49,21 @@ class FakeLLM:
 
     def text(self, system, user, step="generate", variant=0):
         self.calls.append(("text", None))
+        variant = variant % 3
+        rep = re.search(r"<rewrite>\n(.+?)\n</rewrite>", user, re.S)
+        if rep:  # repair: strip the AI-isms
+            return rep.group(1).replace("Moreover, ", "").replace(" Furthermore — it is crucial.", "")
+        section = re.search(r"wording is yours\):\n(.+?)\n\nMust-keep", user, re.S)
+        if section:  # doc mode: one paragraph per "Paragraph k" group
+            groups = re.split(r"Paragraph \d+ \(\w+\):\n", section.group(1))
+            paras = [" ".join(line[2:] for line in g.strip().splitlines()) for g in groups if g.strip()]
+            return "\n\n".join(self._style(p, variant) for p in paras)
         claims = re.search(r"wording is yours to choose\):\n(.+?)\n\n", user, re.S).group(1)
         plain = " ".join(line[2:] for line in claims.splitlines())
-        variant = sum(len(b["text"]) for b in system) % 3
+        return self._style(plain, variant)
+
+    @staticmethod
+    def _style(plain, variant):
         if variant == 0:
             return plain
         if variant == 1:
@@ -100,4 +112,25 @@ def test_rewrite_end_to_end(person):
         assert len(p.candidates) == 3
         # The AI-flavoured variant ("Moreover ... — crucial") should not win against this person.
         assert not p.chosen.startswith("Moreover")
+    print(res.report())
+
+
+@pytest.mark.parametrize("mode", ["doc", "both"])
+def test_rewrite_section_modes(person, mode):
+    from voice.generate.compose import rewrite_document
+    from voice.ingest.loaders import load_text
+
+    doc = load_text(
+        "# A Note\n\nRemote work has changed offices, and many teams now meet less often.\n\n"
+        "This shift has benefits, and it has costs that are easy to miss.\n\n## Later\n\n"
+        "Some teams will return to offices.",
+        doc_id="in",
+    )
+    res = rewrite_document(person, doc, n_candidates=3, llm=FakeLLM(), mode=mode)
+    assert res.text.startswith("# A Note")
+    assert "## Later" in res.text
+    assert len(res.paragraphs) == 2  # two sections
+    assert len(res.paragraphs[0].candidates) == (4 if mode == "both" else 3)
+    for p in res.paragraphs:
+        assert "Moreover" not in p.chosen
     print(res.report())

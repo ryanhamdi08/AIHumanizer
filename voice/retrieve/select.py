@@ -67,3 +67,58 @@ class Retriever:
             chosen.append(best)
             cand.remove(best)
         return [self.chunks[i] for i in chosen]
+
+    def select_documents(
+        self,
+        query_semantic: np.ndarray | None = None,
+        k: int = 4,
+        seed: int = 0,
+        max_words_each: int = 700,
+        topic_penalty: float = 0.5,
+        mmr_lambda: float = 0.7,
+    ) -> list[str]:
+        """Pick k whole documents (as excerpts of up to `max_words_each` words, cut at paragraph
+        boundaries). Same policy as `select`: typical, diverse, not on the input's topic."""
+        by_doc: dict[str, list[int]] = {}
+        for i, c in enumerate(self.chunks):
+            by_doc.setdefault(c.doc_id, []).append(i)
+        ids = list(by_doc)
+        if not ids:
+            return []
+        rng = np.random.default_rng(seed)
+        style = np.stack([self.style[by_doc[d]].mean(axis=0) for d in ids])
+        style /= np.linalg.norm(style, axis=1, keepdims=True) + 1e-9
+        base = style @ self.centroid
+        if query_semantic is not None:
+            sem = np.array([np.clip(self.semantic[by_doc[d]] @ query_semantic, 0, None).mean() for d in ids])
+            base = base - topic_penalty * sem
+        if seed:
+            base = base + rng.normal(0, 0.03, size=len(ids))
+        # Very short documents carry little document-level information.
+        words = np.array([sum(self.chunks[i].n_words for i in by_doc[d]) for d in ids])
+        base = base - 0.1 * (words < 120)
+
+        chosen: list[int] = []
+        cand = list(range(len(ids)))
+        while cand and len(chosen) < k:
+            if chosen:
+                sim = style[cand] @ style[chosen].T
+                score = mmr_lambda * base[cand] - (1 - mmr_lambda) * sim.max(axis=1)
+            else:
+                score = base[cand]
+            best = cand[int(np.argmax(score))]
+            chosen.append(best)
+            cand.remove(best)
+
+        out = []
+        for j in chosen:
+            idx = sorted(by_doc[ids[j]], key=lambda i: self.chunks[i].position)
+            paras, total = [], 0
+            for i in idx:
+                n = self.chunks[i].n_words
+                if paras and total + n > max_words_each:
+                    break
+                paras.append(self.chunks[i].text)
+                total += n
+            out.append("\n\n".join(paras))
+        return out

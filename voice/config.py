@@ -32,7 +32,9 @@ class Settings(BaseSettings):
 
     # Rewrite pipeline
     n_candidates: int = 3  # prompt variants per paragraph
-    n_exemplars: int = 5  # exemplar paragraphs per prompt
+    n_exemplars: int = 5  # exemplar paragraphs per prompt (para mode)
+    n_exemplar_docs: int = 4  # sample documents per prompt (doc mode)
+    mode: str = "para"  # para | doc | both (see voice/generate/compose.py)
     max_copy_span: int = 8  # tokens; longer verbatim spans from the corpus are penalized
 
     # Profile

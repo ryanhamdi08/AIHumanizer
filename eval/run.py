@@ -49,6 +49,9 @@ the rewritten text.
 </text>"""
 
 
+DETAILS: list[dict] = []  # per-candidate diagnostics of system runs, for reranker tuning
+
+
 def _paras(text: str) -> str:
     """Wang et al. texts use single newlines between paragraphs."""
     return "\n\n".join(p.strip() for p in text.split("\n") if p.strip())
@@ -96,14 +99,21 @@ def generate(cond: str, author: Author, idx: int, llm, cache: dict) -> str:
         samples = rng.sample(author.profile_texts, min(5, len(author.profile_texts)))
         block = "\n\n".join(f"<sample>\n{t}\n</sample>" for t in samples)
         return llm.text(FEWSHOT_SYSTEM, FEWSHOT_PROMPT.format(samples=block, draft=draft), step="generate")
-    if cond == "system":
+    if cond.startswith("system"):
         from voice.generate.compose import rewrite_document
         from voice.ingest.loaders import load_text
 
         person = make_person(author)
         doc = load_text(_paras(draft), doc_id="draft", fmt="txt")
         blocks = [b.model_copy(update={"kind": "paragraph"}) if b.kind == "heading" else b for b in doc.blocks]
-        return rewrite_document(person, doc.model_copy(update={"blocks": blocks}), llm=llm).text
+        # "system" = settings default (the original M1 runs were para mode); system_<mode> pins a mode.
+        mode = cond.split("_", 1)[1] if "_" in cond else None
+        res = rewrite_document(person, doc.model_copy(update={"blocks": blocks}), llm=llm, mode=mode)
+        DETAILS.append({"dataset": author.dataset, "author": author.id, "idx": idx, "condition": cond,
+                        "units": [{"unit": u.unit, "candidates": u.candidates, "style": u.style,
+                                   "meaning": u.meaning, "scores": u.scores, "chosen_idx": u.chosen_idx,
+                                   "passed": u.passed} for u in res.paragraphs]})
+        return res.text
     raise ValueError(cond)
 
 
@@ -118,7 +128,7 @@ def score(items: list[dict], authors: dict[str, Author], thresholds: dict) -> li
         it["luar"] = float(q @ r)
         it["luar_pass"] = it["luar"] >= thresholds["luar"]["threshold"]
     for it in items:
-        if it["condition"] in ("fewshot", "system") and it.get("draft"):
+        if it["condition"] != "draft" and it["condition"] != "human" and it.get("draft"):
             f, b = nli_scores(it["draft"], [it["text"]])[0]
             it["nli"] = min(f, b)
     return items
@@ -190,6 +200,9 @@ def main():
                         f.write(json.dumps({"dataset": a.dataset, "author": a.id, "idx": idx,
                                             "condition": cond, "text": text}) + "\n")
                         f.flush()
+                        while DETAILS:
+                            with (runs / f"{args.dataset}_details.jsonl").open("a") as fd:
+                                fd.write(json.dumps(DETAILS.pop()) + "\n")
                     items.append({"author": a.id, "idx": idx, "condition": cond, "text": cache[key],
                                   "draft": cache.get((a.dataset, a.id, idx, "draft"))})
     items = score(items, authors, thresholds)

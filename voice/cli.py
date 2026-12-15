@@ -94,7 +94,8 @@ def rewrite(
     person: str,
     input_path: Path = typer.Argument(..., help="Text to rewrite (.md, .txt, .docx, .pdf)."),
     out: Path = typer.Option(None, "--out", "-o", help="Write the result here (default: print)."),
-    n: int = typer.Option(None, help="Candidates per paragraph (default from settings)."),
+    n: int = typer.Option(None, help="Candidates per paragraph or section (default from settings)."),
+    mode: str = typer.Option(None, help="para | doc | both (default from settings, VOICE_MODE)."),
     diagnostics: bool = typer.Option(True, help="Print per-paragraph scores and gaps."),
 ):
     """Rewrite a document in the person's voice."""
@@ -102,7 +103,7 @@ def rewrite(
     from voice.ingest.loaders import load_path
 
     doc = load_path(input_path)[0]
-    result = rewrite_document(person, doc, n_candidates=n)
+    result = rewrite_document(person, doc, n_candidates=n, mode=mode)
     if out:
         out.write_text(result.text)
         typer.echo(f"Wrote {out}")

@@ -1,20 +1,31 @@
-"""Orchestrate a rewrite (§4): neutralize → per paragraph: retrieve, generate N candidates,
-meaning gate (with one repair), style rerank → assemble with untouched non-paragraph blocks."""
+"""Orchestrate a rewrite (§4): neutralize → generate N candidates → meaning gate (with one repair)
+→ style rerank → assemble with untouched non-paragraph blocks.
+
+Modes (VOICE_MODE or --mode):
+  para  one paragraph at a time, exemplar paragraphs in the prompt (the M1 design)
+  doc   one section (run of paragraphs between headings) at a time, whole sample documents in the
+        prompt; the model may re-paragraph like the person would
+  both  doc candidates plus the para result as one more candidate; the gate and reranker choose"""
 
 from __future__ import annotations
 
 import random
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from voice.config import get_settings
 from voice.generate.llm import LLM, cached_system, get_llm
-from voice.generate.neutralize import DocumentPlan, neutralize
+from voice.generate.neutralize import DocumentPlan, PlanParagraph, neutralize
 from voice.generate.prompts import (
     REPAIR,
+    document_exemplar_block,
     exemplar_block,
     paragraph_request,
     repair_request,
+    section_request,
     stable_system,
 )
 from voice.models import embed_semantic, embed_style
@@ -39,6 +50,7 @@ class ParagraphResult:
     chosen_idx: int
     passed: bool
     repaired: bool = False
+    unit: str = "paragraph"
 
 
 @dataclass
@@ -47,12 +59,13 @@ class RewriteResult:
     paragraphs: list[ParagraphResult] = field(default_factory=list)
     plan: DocumentPlan | None = None
     usage: dict = field(default_factory=dict)
+    mode: str = "para"
 
     def report(self) -> str:
         lines = []
         for p in self.paragraphs:
             status = "ok" if p.passed else "MEANING CHECK FAILED (kept best-scoring candidate; review)"
-            lines.append(f"[{p.index}] {status}{' (repaired)' if p.repaired else ''}; "
+            lines.append(f"[{p.unit} {p.index}] {status}{' (repaired)' if p.repaired else ''}; "
                          f"chose candidate {p.chosen_idx + 1}/{len(p.candidates)}")
             s = p.style[p.chosen_idx]
             lines.append(f"     style cos {s['style_cos']:.3f} | fw JSD {s['fw_jsd']:.3f} | "
@@ -66,10 +79,63 @@ class RewriteResult:
         return "\n".join(lines)
 
 
+def _sections(doc: Document) -> list[list[int]]:
+    """Runs of consecutive paragraph blocks, as indices into doc.paragraphs. Headings, lists, quotes
+    and other blocks split runs and stay untouched."""
+    runs: list[list[int]] = []
+    pi, open_run = 0, False
+    for b in doc.blocks:
+        if b.kind == "paragraph":
+            if not open_run:
+                runs.append([])
+                open_run = True
+            runs[-1].append(pi)
+            pi += 1
+        else:
+            open_run = False
+    return runs
+
+
+def _merged_plan(pps: list[PlanParagraph]) -> PlanParagraph:
+    claims, seen = [], set()
+    for pp in pps:
+        for c in pp.claims:
+            cid = c.id if c.id not in seen else f"{c.id}_{pp.index}"
+            seen.add(cid)
+            claims.append(c.model_copy(update={"id": cid}))
+    keep = list(dict.fromkeys(k for pp in pps for k in pp.must_keep))
+    return PlanParagraph(index=pps[0].index, role="body", claims=claims,
+                         neutral_text="\n\n".join(pp.neutral_text for pp in pps), must_keep=keep)
+
+
+def _style_emb_long(texts: list[str]) -> np.ndarray:
+    """Style embedding of multi-paragraph text: mean of paragraph embeddings (the model truncates)."""
+    pieces, owner = [], []
+    for i, t in enumerate(texts):
+        ps = [p for p in t.split("\n\n") if p.strip()] or [t]
+        pieces += ps
+        owner += [i] * len(ps)
+    e = embed_style(pieces)
+    owner_a = np.array(owner)
+    out = np.stack([e[owner_a == i].mean(axis=0) for i in range(len(texts))])
+    return out / (np.linalg.norm(out, axis=1, keepdims=True) + 1e-9)
+
+
+def _clean_output(text: str) -> str:
+    """Drop wrappers models sometimes add despite instructions."""
+    t = text.strip()
+    t = re.sub(r"^```\w*\n|\n```$", "", t).strip()
+    t = re.sub(r"^<[a-z_]+>\s*|\s*</[a-z_]+>$", "", t).strip()
+    return t
+
+
 def rewrite_document(person: str, doc: Document, n_candidates: int | None = None,
-                     llm: LLM | None = None) -> RewriteResult:
+                     llm: LLM | None = None, mode: str | None = None) -> RewriteResult:
     s = get_settings()
     n = n_candidates or s.n_candidates
+    mode = mode or s.mode
+    if mode not in ("para", "doc", "both"):
+        raise ValueError(f"mode must be para, doc or both, not {mode!r}")
     store = PersonStore(person)
     profile = store.load_profile()
     retriever = Retriever.load(store)
@@ -80,53 +146,92 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
 
     plan = neutralize(llm, doc)
     paras = doc.paragraphs
-    stable = stable_system(render_profile_sheet(profile))
-
-    # Exemplar sets per (variant, role), fixed for the whole document so the system prompt
-    # prefix is identical across paragraphs and gets prompt-cached.
+    sheet = render_profile_sheet(profile)
     doc_sem = embed_semantic([" ".join(p.text for p in paras)])[0]
-    exemplar_sets: dict[tuple[int, str], str] = {}
-    for v in range(n):
-        for role in ("intro", "body", "conclusion"):
-            ex = retriever.select(role, query_semantic=doc_sem, k=s.n_exemplars, seed=v)
-            # Each variant sees a different sample of the person's rewrite pairs (trainer + edits).
-            vp = random.Random(v).sample(pairs, min(5, len(pairs))) if pairs else []
-            exemplar_sets[(v, role)] = exemplar_block(ex, vp)
 
-    results: list[ParagraphResult] = []
+    # Exemplar sets are fixed for the whole document so the system prompt prefix is identical across
+    # calls and gets prompt-cached. Each variant sees a different sample of the person's rewrite pairs.
+    def variant_pairs(v: int) -> list:
+        return random.Random(v).sample(pairs, min(5, len(pairs))) if pairs else []
+
+    para_stable = stable_system(sheet, "paragraph")
+    para_sets: dict[tuple[int, str], str] = {}
+    doc_stable = stable_system(sheet, "text")
+    doc_sets: dict[int, str] = {}
+    if mode in ("para", "both"):
+        for v in range(n):
+            for role in ("intro", "body", "conclusion"):
+                ex = retriever.select(role, query_semantic=doc_sem, k=s.n_exemplars, seed=v)
+                para_sets[(v, role)] = exemplar_block(ex, variant_pairs(v))
+    if mode in ("doc", "both"):
+        for v in range(n):
+            docs = retriever.select_documents(query_semantic=doc_sem, k=s.n_exemplar_docs, seed=v)
+            doc_sets[v] = document_exemplar_block(docs, variant_pairs(v))
+
+    units: list[ParagraphResult] = []
+    section_out: dict[int, str] = {}  # first paragraph index of a run -> rewritten run text
     previous: str | None = None
-    for i, (para, pp) in enumerate(zip(paras, plan.paragraphs)):
-        next_neutral = plan.paragraphs[i + 1].neutral_text if i + 1 < len(plan.paragraphs) else None
-        request = paragraph_request(pp, len(para.text.split()), previous, next_neutral)
+    for si, run in enumerate(_sections(doc)):
+        run_paras = [paras[i] for i in run]
+        run_plan = [plan.paragraphs[i] for i in run]
+        original = "\n\n".join(p.text for p in run_paras)
+        candidates: list[str] = []
+        para_results: list[ParagraphResult] = []
 
-        def gen(v: int, request=request, pp=pp) -> str:
-            system = cached_system(stable) + cached_system(exemplar_sets[(v, pp.role)])
-            return llm.text(system, request, step="generate", variant=v)
+        if mode in ("para", "both"):
+            prev = previous
+            for i, para, pp in zip(run, run_paras, run_plan):
+                nxt = plan.paragraphs[i + 1].neutral_text if i + 1 < len(plan.paragraphs) else None
+                res = _rewrite_paragraph(llm, scorer, para_stable, para_sets, pp, para.text, prev, nxt, n,
+                                         s.max_copy_span)
+                res.index = i
+                para_results.append(res)
+                prev = res.chosen
+            if mode == "para":
+                units += para_results
+                section_out[run[0]] = "\n\n".join(r.chosen for r in para_results)
+                previous = para_results[-1].chosen
+                continue
+
+        request = section_request(run_plan, len(original.split()), previous, plan.genre)
+
+        def gen(v: int, request=request) -> str:
+            system = cached_system(doc_stable) + cached_system(doc_sets[v])
+            return _clean_output(llm.text(system, request, step="generate", variant=v))
 
         with ThreadPoolExecutor(max_workers=n) as ex:
             candidates = list(ex.map(gen, range(n)))
+        if para_results:  # "both": the paragraph-by-paragraph rewrite competes as one more candidate
+            candidates.append("\n\n".join(r.chosen for r in para_results))
 
-        m = meaning.evaluate(llm, pp, para.text, candidates)
-        res = _gate_and_rank(scorer, para.text, candidates, m, s.max_copy_span)
-        if not res.passed:  # one repair attempt on the best failing candidate
+        merged = _merged_plan(run_plan)
+        m = meaning.evaluate(llm, merged, original, candidates)
+        res = _gate_and_rank(scorer, original, candidates, m, s.max_copy_span, long=True)
+        if not res.passed:
             bm = m[res.chosen_idx]
-            fixed = llm.text(cached_system(stable, REPAIR),
-                             repair_request(res.chosen, bm.missing_claims, bm.missing_strings),
-                             step="generate")
-            m2 = m + meaning.evaluate(llm, pp, para.text, [fixed])
-            res2 = _gate_and_rank(scorer, para.text, candidates + [fixed], m2, s.max_copy_span)
+            fixed = _clean_output(llm.text(cached_system(doc_stable, REPAIR),
+                                           repair_request(res.chosen, bm.missing_claims, bm.missing_strings,
+                                                          bm.added),
+                                           step="generate"))
+            m2 = m + meaning.evaluate(llm, merged, original, [fixed])
+            res2 = _gate_and_rank(scorer, original, candidates + [fixed], m2, s.max_copy_span, long=True)
             if res2.passed:
                 res2.repaired = res2.chosen_idx == len(candidates)
                 res = res2
-        res.index = i
-        results.append(res)
+        res.index = si
+        res.unit = "section"
+        if para_results and res.chosen_idx == len(candidates) - 1 and not res.repaired:
+            res.unit = "section (paragraph mode won)"
+        units.append(res)
+        section_out[run[0]] = res.chosen
         previous = res.chosen
 
-    # Reassemble: rewritten paragraphs in place; headings, lists, quotes, references untouched.
+    # Reassemble: rewritten runs in place; headings, lists, quotes, references untouched.
     out_blocks, pi = [], 0
     for b in doc.blocks:
         if b.kind == "paragraph":
-            out_blocks.append(results[pi].chosen)
+            if pi in section_out:
+                out_blocks.append(section_out[pi])
             pi += 1
         elif b.kind == "heading":
             # level 0 = header lines and unstyled titles: keep as plain lines
@@ -140,12 +245,38 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
     u = llm.usage
     usage = {"calls": u.calls, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
              "cache_read_tokens": u.cache_read_tokens, "cost": u.cost(), "seconds": u.seconds}
-    return RewriteResult(text="\n\n".join(out_blocks), paragraphs=results, plan=plan, usage=usage)
+    return RewriteResult(text="\n\n".join(out_blocks), paragraphs=units, plan=plan, usage=usage, mode=mode)
+
+
+def _rewrite_paragraph(llm: LLM, scorer: StyleScorer, stable: str, sets: dict, pp: PlanParagraph,
+                       original: str, previous: str | None, next_neutral: str | None, n: int,
+                       max_copy_span: int) -> ParagraphResult:
+    request = paragraph_request(pp, len(original.split()), previous, next_neutral)
+
+    def gen(v: int) -> str:
+        system = cached_system(stable) + cached_system(sets[(v, pp.role)])
+        return _clean_output(llm.text(system, request, step="generate", variant=v))
+
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        candidates = list(ex.map(gen, range(n)))
+    m = meaning.evaluate(llm, pp, original, candidates)
+    res = _gate_and_rank(scorer, original, candidates, m, max_copy_span)
+    if not res.passed:  # one repair attempt on the best failing candidate
+        bm = m[res.chosen_idx]
+        fixed = _clean_output(llm.text(cached_system(stable, REPAIR),
+                                       repair_request(res.chosen, bm.missing_claims, bm.missing_strings, bm.added),
+                                       step="generate"))
+        m2 = m + meaning.evaluate(llm, pp, original, [fixed])
+        res2 = _gate_and_rank(scorer, original, candidates + [fixed], m2, max_copy_span)
+        if res2.passed:
+            res2.repaired = res2.chosen_idx == len(candidates)
+            res = res2
+    return res
 
 
 def _gate_and_rank(scorer: StyleScorer, original: str, candidates: list[str],
-                   m: list[meaning.MeaningResult], max_copy_span: int) -> ParagraphResult:
-    emb = embed_style(candidates)
+                   m: list[meaning.MeaningResult], max_copy_span: int, long: bool = False) -> ParagraphResult:
+    emb = _style_emb_long(candidates) if long else embed_style(candidates)
     st = scorer.score(candidates, emb)
     scores = combine(st, max_copy_span)
     passed = [i for i, r in enumerate(m) if r.passed]

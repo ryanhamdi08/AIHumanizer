@@ -673,3 +673,19 @@ Human ceiling: the real held-out blog posts pass the LUAR threshold 70% of the t
 - **Retrieval.** Per claim: 0.6·text similarity + 0.4·skeleton similarity, plus purpose and role bonuses, MMR for variety, 8 options.
 - **Composer.** One structured call per section: for each point, choose a source and change as few words as possible. Per-point NLI check and one targeted redo; then the usual meaning gate and repair.
 - **Provenance.** Code labels each output sentence verbatim / adapted (≥ 50% token overlap with a bank sentence) / new; reuse rate = share of output tokens in 4-grams found in the person's writing. `--sources` writes the scrapbook view.
+
+**Collage results** (blog, 10 authors × 2 posts, normalized LUAR; per-item SD about 0.05, so differences under about 0.02 in a mean are noise):
+
+| Condition | dev @30k words | test @30k | dev @10k |
+|---|---|---|---|
+| human | 0.761 | 0.757 | 0.761 |
+| collage (with mosaic) | 0.618, meaning 100% | **0.636, meaning 85%, 30% in-range** | 0.598, meaning 85% |
+| collage + doc fallback | 0.603, meaning 85% | | |
+| few-shot | 0.593, meaning 60% | 0.607, 55% | 0.593, 60% |
+| doc mode | 0.555, meaning 90% | 0.583, 85% | 0.558, 95% |
+| draft | 0.506 | 0.533 | 0.506 |
+
+- **Mosaic.** Every variant answers the same numbered points, so one extra candidate takes, for each point, the version that passes NLI both ways with the most of the person's words (plain claim as the last resort). It lifted dev meaning from 65% to 100% at no extra API cost.
+- **Collage became the default** after the test split. The edge over few-shot shrinks at 10k words, so more imported writing matters directly.
+- **Doc fallback.** On the owner's fact-dense essay (331-sentence bank, mostly other topics), no sentence fit, and the mosaic fell back to plain claims, which read like the draft. Sections where fewer than 20% of sentences are the person's own (`VOICE_COLLAGE_MIN_OWN`) are now redone in doc mode. On blog it made no difference beyond noise.
+- **Misses against the plan's criteria.** 4-gram reuse is about 18–28% against a target of 50%, but real authors only reach 19% against their own other posts, so the target was wrong. Coherence is 3.2–3.5 against few-shot's 4.4, but the judge gives real human posts 3.5, so it rewards polish more than it catches seams.

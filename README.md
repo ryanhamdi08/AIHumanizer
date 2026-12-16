@@ -35,7 +35,7 @@ uv run voice ingest me ~/Documents/essays --genre essay   # .docx .md .txt .pdf,
 uv run voice profile me                                   # builds the profile (--no-holdout to use everything)
 uv run voice index me                                     # embeds paragraphs and builds the sentence bank
 uv run voice rewrite me draft.md -o draft.mine.md         # rewrite in your voice, with diagnostics
-uv run voice rewrite me draft.md --mode collage --sources # rebuild from your own sentences; writes a sources file
+uv run voice rewrite me draft.md --sources                # also write a sources file (which sentence came from where)
 uv run voice score me draft.md draft.mine.md               # how much each sounds like you, vs your own essays (local)
 uv run voice save-edit me draft.mine.md draft.fixed.md    # your corrections become training pairs
 uv run voice gaps me                                      # what your profile is missing
@@ -64,7 +64,7 @@ Environment variables prefixed `VOICE_` (or a `.env` file), see `voice/config.py
 | Variable | Default | Meaning |
 |---|---|---|
 | `VOICE_N_CANDIDATES` | 3 | Candidates per paragraph (para mode) or section (doc mode) |
-| `VOICE_MODE` | `para` | `para`: one paragraph at a time; `doc`: whole sections (~650 words) at a time with whole sample documents, free to re-paragraph; `both`: pool both and let the reranker choose; `collage`: rebuild from your own sentences. Also `voice rewrite --mode` |
+| `VOICE_MODE` | `collage` | `collage`: rebuild from your own sentences (needs `voice index`; falls back to `doc` without it); `para`: one paragraph at a time; `doc`: whole sections (~650 words) at a time with whole sample documents, free to re-paragraph; `both`: pool para and doc candidates. Also `voice rewrite --mode` |
 | `VOICE_PROVIDER` | `deepseek` | `deepseek` or `anthropic` |
 | `VOICE_MODEL_GENERATE` | provider default (`deepseek-flash` / `claude-opus-5-5`) | Model that writes candidates |
 | `VOICE_MODEL_NEUTRALIZE`, `VOICE_MODEL_CHECK` | provider default | Planning and meaning-check models (e.g. `deepseek-v4-pro` for a stricter check) |

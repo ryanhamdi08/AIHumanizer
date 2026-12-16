@@ -139,7 +139,7 @@ def generate(cond: str, author: Author, idx: int, llm, cache: dict) -> str:
         person = make_person(author)
         doc = load_text(_paras(draft), doc_id="draft", fmt="txt")
         blocks = [b.model_copy(update={"kind": "paragraph"}) if b.kind == "heading" else b for b in doc.blocks]
-        # "system" = settings default (the original M1 runs were para mode); system_<mode> pins a mode.
+        # "system" = settings default (collage since 2026-12-15; the original M1 runs were para mode); system_<mode> pins a mode.
         # A "+tag" suffix only labels the run (e.g. system_doc+pro run with VOICE_MODEL_GENERATE set).
         base = cond.split("+", 1)[0]
         mode = base.split("_", 1)[1] if "_" in base else None

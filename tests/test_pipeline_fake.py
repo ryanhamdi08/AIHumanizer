@@ -118,7 +118,7 @@ def test_rewrite_end_to_end(person):
         doc_id="in",
     )
     llm = FakeLLM()
-    res = rewrite_document(person, doc, n_candidates=3, llm=llm)
+    res = rewrite_document(person, doc, n_candidates=3, llm=llm, mode="para")
     assert res.text.startswith("# A Note")
     assert len(res.paragraphs) == 2
     for p in res.paragraphs:
@@ -149,9 +149,38 @@ def test_rewrite_section_modes(person, mode):
     print(res.report())
 
 
-def test_rewrite_collage(person):
+def _note():
+    from voice.ingest.loaders import load_text
+
+    return load_text(
+        "# A Note\n\nRemote work has changed offices, and many teams now meet less often.\n\n"
+        "This shift has benefits, and it has costs that are easy to miss.",
+        doc_id="in",
+    )
+
+
+def test_rewrite_collage_falls_back_to_doc(person, monkeypatch):
+    from voice.config import get_settings
+    from voice.generate.compose import rewrite_document
+
+    monkeypatch.setenv("VOICE_COLLAGE_MIN_OWN", "1.01")  # no section can reach it
+    get_settings.cache_clear()
+    try:
+        res = rewrite_document(person, _note(), n_candidates=2, llm=FakeLLM(), mode="collage")
+    finally:
+        monkeypatch.delenv("VOICE_COLLAGE_MIN_OWN")
+        get_settings.cache_clear()
+    assert res.paragraphs[0].unit.startswith("section (doc mode")
+    assert res.text.startswith("# A Note")
+
+
+def test_rewrite_collage(person, monkeypatch):
+    from voice.config import get_settings
     from voice.generate.compose import rewrite_document
     from voice.ingest.loaders import load_text
+
+    monkeypatch.setenv("VOICE_COLLAGE_MIN_OWN", "0")  # keep the collage result whatever the fake LLM wrote
+    get_settings.cache_clear()
 
     doc = load_text(
         "# A Note\n\nRemote work has changed offices, and many teams now meet less often.\n\n"

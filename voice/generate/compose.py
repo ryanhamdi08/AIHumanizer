@@ -188,6 +188,9 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
     if mode not in ("para", "doc", "both", "collage"):
         raise ValueError(f"mode must be para, doc, both or collage, not {mode!r}")
     store = PersonStore(person)
+    if mode == "collage" and not store.emb_path("bank_text").exists():
+        print(f"No sentence bank for '{person}' yet (run `voice index {person}`); using doc mode instead.")
+        mode = "doc"
     profile = store.load_profile()
     retriever = Retriever.load(store)
     centroid = style_centroid(store)
@@ -197,13 +200,6 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
 
     plan = neutralize(llm, doc)
     paras = doc.paragraphs
-    if mode == "collage":
-        from voice.collage.compose import collage_sections
-
-        runs = _split_long(_sections(doc), [len(p.text.split()) for p in paras], s.max_section_words)
-        units, section_out = collage_sections(llm, person, profile, scorer, doc, plan, runs, n,
-                                              s.collage_options_per_claim)
-        return _finish(doc, section_out, units, plan, llm, mode)
     sheet = render_profile_sheet(profile)
     doc_sem = embed_semantic([" ".join(p.text for p in paras)])[0]
 
@@ -221,41 +217,16 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
             for role in ("intro", "body", "conclusion"):
                 ex = retriever.select(role, query_semantic=doc_sem, k=s.n_exemplars, seed=v)
                 para_sets[(v, role)] = exemplar_block(ex, variant_pairs(v))
-    if mode in ("doc", "both"):
+    if mode in ("doc", "both", "collage"):  # collage: for sections where too few own sentences fit
         for v in range(n):
             docs = retriever.select_documents(query_semantic=doc_sem, k=s.n_exemplar_docs, seed=v,
                                               policy=s.exemplar_select,
                                               max_words_each=1500 if s.exemplar_select == "random" else 700)
             doc_sets[v] = document_exemplar_block(docs, variant_pairs(v))
 
-    units: list[ParagraphResult] = []
-    section_out: dict[int, str] = {}  # first paragraph index of a run -> rewritten run text
-    previous: str | None = None
-    runs = _sections(doc)
-    if mode != "para":
-        runs = _split_long(runs, [len(p.text.split()) for p in paras], s.max_section_words)
-    for si, run in enumerate(runs):
-        run_paras = [paras[i] for i in run]
-        run_plan = [plan.paragraphs[i] for i in run]
-        original = "\n\n".join(p.text for p in run_paras)
-        candidates: list[str] = []
-        para_results: list[ParagraphResult] = []
-
-        if mode in ("para", "both"):
-            prev = previous
-            for i, para, pp in zip(run, run_paras, run_plan):
-                nxt = plan.paragraphs[i + 1].neutral_text if i + 1 < len(plan.paragraphs) else None
-                res = _rewrite_paragraph(llm, scorer, para_stable, para_sets, pp, para.text, prev, nxt, n,
-                                         s.max_copy_span)
-                res.index = i
-                para_results.append(res)
-                prev = res.chosen
-            if mode == "para":
-                units += para_results
-                section_out[run[0]] = "\n\n".join(r.chosen for r in para_results)
-                previous = para_results[-1].chosen
-                continue
-
+    def doc_section(run_plan, original: str, previous: str | None, para_results=()) -> tuple[ParagraphResult, int]:
+        """One section in doc mode: n candidates from whole sample documents, meaning gate, repair.
+        Also returns the number of candidates before any repair."""
         lite = s.prompt == "lite"
         if lite:
             request = lite_section_request(original, previous)
@@ -285,9 +256,56 @@ def rewrite_document(person: str, doc: Document, n_candidates: int | None = None
             if res2.passed:
                 res2.repaired = res2.chosen_idx == len(candidates)
                 res = res2
+        return res, len(candidates)
+
+    if mode == "collage":
+        from voice.collage.compose import collage_sections
+
+        runs = _split_long(_sections(doc), [len(p.text.split()) for p in paras], s.max_section_words)
+        units, section_out = collage_sections(llm, person, profile, scorer, doc, plan, runs, n,
+                                              s.collage_options_per_claim)
+        for u in units:  # too few of the person's sentences fit: doc mode beats restating the plan
+            own = [r for r in u.provenance if r["kind"] != "new"]
+            if u.provenance and len(own) / len(u.provenance) < s.collage_min_own:
+                run = runs[u.index]
+                prev = units[u.index - 1].chosen if u.index > 0 else None
+                res, _ = doc_section([plan.paragraphs[i] for i in run], u.original, prev)
+                res.index, res.unit = u.index, "section (doc mode: too few own sentences fit)"
+                units[u.index] = res
+                section_out[run[0]] = res.chosen
+        return _finish(doc, section_out, units, plan, llm, mode)
+
+    units: list[ParagraphResult] = []
+    section_out: dict[int, str] = {}  # first paragraph index of a run -> rewritten run text
+    previous: str | None = None
+    runs = _sections(doc)
+    if mode != "para":
+        runs = _split_long(runs, [len(p.text.split()) for p in paras], s.max_section_words)
+    for si, run in enumerate(runs):
+        run_paras = [paras[i] for i in run]
+        run_plan = [plan.paragraphs[i] for i in run]
+        original = "\n\n".join(p.text for p in run_paras)
+        para_results: list[ParagraphResult] = []
+
+        if mode in ("para", "both"):
+            prev = previous
+            for i, para, pp in zip(run, run_paras, run_plan):
+                nxt = plan.paragraphs[i + 1].neutral_text if i + 1 < len(plan.paragraphs) else None
+                res = _rewrite_paragraph(llm, scorer, para_stable, para_sets, pp, para.text, prev, nxt, n,
+                                         s.max_copy_span)
+                res.index = i
+                para_results.append(res)
+                prev = res.chosen
+            if mode == "para":
+                units += para_results
+                section_out[run[0]] = "\n\n".join(r.chosen for r in para_results)
+                previous = para_results[-1].chosen
+                continue
+
+        res, n_cands = doc_section(run_plan, original, previous, para_results)
         res.index = si
         res.unit = "section"
-        if para_results and res.chosen_idx == len(candidates) - 1 and not res.repaired:
+        if para_results and res.chosen_idx == n_cands - 1 and not res.repaired:
             res.unit = "section (paragraph mode won)"
         units.append(res)
         section_out[run[0]] = res.chosen
